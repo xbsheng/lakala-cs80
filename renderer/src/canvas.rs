@@ -399,27 +399,42 @@ impl<'a> Canvas2D<'a> {
 
     /// Canvas 2D 没有 letter-spacing，这里逐字画。
     pub fn tracked_text(&mut self, text: &str, x: f32, y: f32, spacing: f32) {
-        let chars: Vec<char> = text.chars().collect();
-        if chars.is_empty() {
+        self.tracked_text_fit(text, x, y, spacing, f32::INFINITY);
+    }
+
+    pub fn tracked_text_fit(&mut self, text: &str, x: f32, y: f32, spacing: f32, max_w: f32) {
+        let mut glyphs: Vec<_> = text.chars().map(|ch| {
+            let glyph = ch.to_string();
+            let width = self.measure_text(&glyph);
+            (glyph, width)
+        }).collect();
+        if glyphs.is_empty() {
             return;
         }
-        let widths: Vec<f32> = chars
-            .iter()
-            .map(|c| self.measure_text(&c.to_string()))
-            .collect();
-        let total: f32 = widths.iter().sum::<f32>() + spacing * (chars.len() as f32 - 1.0);
+        let mut total = glyphs.iter().map(|(_, width)| width + spacing).sum::<f32>() - spacing;
+        if total > max_w {
+            let dots = self.measure_text("…");
+            if dots > max_w {
+                return;
+            }
+            total += dots + spacing;
+            while total > max_w {
+                let Some((_, width)) = glyphs.pop() else { break };
+                total -= width + spacing;
+            }
+            glyphs.push(("…".to_owned(), dots));
+        }
         let mut cx = match self.align {
             Align::Left => x,
             Align::Center => x - total / 2.0,
             Align::Right => x - total,
         };
-        for (ch, w) in chars.iter().zip(widths.iter()) {
-            let text = ch.to_string();
+        for (text, w) in glyphs {
             let font = self.font_for(&text);
             let by = self.baseline_y_for(&font, y);
             self.canvas
                 .draw_str(&text, (cx, by), &font, &self.fill_paint());
-            cx += *w + spacing;
+            cx += w + spacing;
         }
     }
 
@@ -427,15 +442,18 @@ impl<'a> Canvas2D<'a> {
         if self.measure_text(text) <= max_w {
             return text.to_string();
         }
-        let mut s: Vec<char> = text.chars().collect();
-        while s.len() > 1 {
-            s.pop();
-            let candidate = format!("{}…", s.iter().collect::<String>());
-            if self.measure_text(&candidate) <= max_w {
-                return candidate;
-            }
+        if self.measure_text("…") > max_w {
+            return String::new();
         }
-        "…".to_string()
+        let mut fitted = "…".to_owned();
+        for (i, ch) in text.char_indices() {
+            let candidate = format!("{}…", &text[..i + ch.len_utf8()]);
+            if self.measure_text(&candidate) > max_w {
+                break;
+            }
+            fitted = candidate;
+        }
+        fitted
     }
 
     pub fn fit_font(&mut self, text: &str, max_w: f32, size: f32, weight: u16, mono: bool) -> f32 {

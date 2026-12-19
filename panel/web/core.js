@@ -1,5 +1,5 @@
 // 常量 + 状态 + API + 数据调度
-import { WIDGETS } from './widgets.js';
+import { WIDGETS, newsRotateSeconds } from './widgets.js';
 
 export const COLS = 5;
 export const ROWS = 8;
@@ -9,6 +9,7 @@ export const H = ROWS * CELL;
 
 export const state = {
   layout: null,
+  layoutRevision: null,
   data: {},          // widgetId -> 数据
   selected: null,    // widgetId
   zoom: 0.52,
@@ -36,9 +37,10 @@ export async function postJson(path, obj) {
 }
 
 export async function loadLayout() {
-  const layout = await api('/api/layout');
+  const { layoutRevision, ...layout } = await api('/api/layout');
   if (!layout.pages) layout.pages = [];
   state.layout = layout;
+  state.layoutRevision = layoutRevision;
   // 先把上次落盘的数据铺进去：换面板/重开窗口立刻有内容，不用等网络
   state.data = { ...loadDataCache(), ...state.data };
   return state.layout;
@@ -83,11 +85,20 @@ function saveDataCache() {
 }
 
 export async function saveLayout() {
-  await api('/api/layout', {
+  const pages = state.layout.pages.map((page) => {
+    if (page.type !== 'grid' || !Array.isArray(page.widgets)) return page;
+    const widgets = page.widgets.map((widget) => {
+      if (widget.type !== 'news') return widget;
+      return { ...widget, config: { ...widget.config, rotate: newsRotateSeconds(widget.config?.rotate) } };
+    });
+    return { ...page, widgets };
+  });
+  const { layoutRevision } = await api('/api/layout', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(state.layout),
+    body: JSON.stringify({ ...state.layout, pages }),
   });
+  return layoutRevision;
 }
 
 export const pages = () => (state.layout ? state.layout.pages : []);
@@ -107,7 +118,6 @@ export const widgetById = (id) => {
 
 export async function setActivePage(id) {
   await postJson('/api/pages/active', { id });
-  state.layout.activePage = id;
 }
 
 const moduleCache = new Map();

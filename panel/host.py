@@ -3261,6 +3261,16 @@ def ha_states(ids):
 
 
 # ---------------- HTTP ----------------
+LAYOUT_WRITE_LOCK = threading.Lock()
+
+
+def layout_revision(layout):
+    # 切设备活动页不改变任何页面的绘制内容。
+    content = {k: v for k, v in layout.items() if k not in ("activePage", "layoutRevision")}
+    serialized = json.dumps(content, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(serialized.encode("ascii")).hexdigest()
+
+
 def load_layout():
     try:
         with open(LAYOUT, encoding="utf-8") as f:
@@ -3360,7 +3370,8 @@ class Handler(BaseHTTPRequestHandler):
         url = urllib.parse.urlparse(self.path)
         path, qs = url.path, urllib.parse.parse_qs(url.query)
         if path == "/api/layout":
-            return self._send(200, load_layout())
+            layout = load_layout()
+            return self._send(200, dict(layout, layoutRevision=layout_revision(layout)))
         if path == "/api/push/status":
             return self._send(200, self.device.frame_status())
         if path == "/api/status":
@@ -3487,8 +3498,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self._send(400, {"error": str(exc)})
             if layout.get("reset"):
                 layout = json.loads(json.dumps(DEFAULT_LAYOUT))
-            save_layout(migrate_layout(layout))
-            return self._send(200, {"ok": True})
+            layout = migrate_layout(layout)
+            layout.pop("layoutRevision", None)
+            with LAYOUT_WRITE_LOCK:
+                save_layout(layout)
+            return self._send(200, {"ok": True, "layoutRevision": layout_revision(layout)})
         return self._send(404, {"error": "not found"})
 
     def do_POST(self):
@@ -3564,12 +3578,16 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, dict(result, color=spec))
         if url.path == "/api/pages/active":
             body = json.loads(self.rfile.read(n) or b"{}")
-            layout = load_layout()
-            if any(p["id"] == body.get("id") for p in layout["pages"]):
-                layout["activePage"] = body["id"]
-                save_layout(layout)
-                return self._send(200, {"ok": True, "activePage": layout["activePage"]})
-            return self._send(400, {"error": "no such page"})
+            page_id = body.get("id")
+            with LAYOUT_WRITE_LOCK:
+                layout = load_layout()
+                found = any(p["id"] == page_id for p in layout["pages"])
+                if found:
+                    layout["activePage"] = page_id
+                    save_layout(layout)
+            if not found:
+                return self._send(400, {"error": "no such page"})
+            return self._send(200, {"ok": True, "activePage": page_id})
         if url.path == "/api/device/reconnect":
             self.device.reconnect()
             return self._send(200, {"ok": True})

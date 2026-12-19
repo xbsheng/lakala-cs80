@@ -5,6 +5,8 @@ use serde_json::Value;
 pub struct Layout {
     #[serde(default)]
     pub version: u32,
+    #[serde(rename = "layoutRevision", default)]
+    pub layout_revision: Option<String>,
     #[serde(rename = "activePage", default)]
     pub active_page: Option<String>,
     #[serde(default)]

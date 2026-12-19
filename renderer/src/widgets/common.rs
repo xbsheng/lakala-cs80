@@ -38,18 +38,20 @@ pub fn card(
     }
 
     let size = (box_.height() * 0.062).clamp(11.0, 17.0);
+    c.set_font(size * 0.92, 500, true);
+    let fitted_meta = c.ellipsis(meta, inner.width() * 0.55);
+    let meta_w = if fitted_meta.is_empty() { 0.0 } else { c.measure_text(&fitted_meta) + size * 0.6 };
     c.set_align(Align::Left);
     c.set_baseline(Baseline::Top);
     c.set_font(size, 600, false);
     c.set_fill(t.fg4);
-    c.tracked_text(title, inner.left, box_.top + pad * 0.72, size * 0.1);
+    c.tracked_text_fit(title, inner.left, box_.top + pad * 0.72, size * 0.1, inner.width() - meta_w);
 
     if !meta.is_empty() {
         c.set_align(Align::Right);
-        c.set_font(size * 0.92, 500, false);
+        c.set_font(size * 0.92, 500, true);
         c.set_fill(meta_color);
-        let text = c.ellipsis(meta, inner.width() * 0.55);
-        c.fill_text(&text, inner.right, box_.top + pad * 0.72);
+        c.fill_text(&fitted_meta, inner.right, box_.top + pad * 0.72);
     }
 
     let head_h = size + pad * 0.9;
@@ -466,7 +468,7 @@ pub fn news_sources(cfg: &Value) -> Vec<&'static str> {
 pub fn news_label(cfg: &Value, id: &str) -> String {
     if let Some(labels) = cfg.get("labels").and_then(Value::as_object) {
         if let Some(v) = labels.get(id).and_then(Value::as_str).filter(|s| !s.trim().is_empty()) {
-            return v.to_string();
+            return v.trim().to_string();
         }
     }
     NEWS_TABS
