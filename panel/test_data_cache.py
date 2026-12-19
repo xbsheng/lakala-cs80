@@ -118,13 +118,16 @@ class DataCacheTest(unittest.TestCase):
             "b": lambda: [{"title": "B"}],
         }
         with patch.multiple(host, SOURCE_CACHE=source_cache, NEWS=news_sources), \
-                patch.object(host, "stock", return_value={"price": 42}) as quote, \
-                patch.object(host, "minute", return_value={"points": [["09:30", 42]]}) as minute:
+                patch.object(host, "stock", return_value={"price": 42, "fetchedAt": 2000}) as quote, \
+                patch.object(host, "minute", return_value={"points": [["09:30", 42]], "fetchedAt": 1000}) as minute:
             initial = host.news("a")
             both = host.news("a,b,a")
             self.assertEqual(initial["fetchedAt"], both["fetchedAt"])
             self.assertEqual(both["a"], initial["a"])
-            self.assertEqual(host.portfolio("abc")["fetchedAt"], host.portfolio("abc,xyz")["fetchedAt"])
+            initial = host.portfolio("abc")
+            self.assertEqual(initial["items"][0]["fetchedAt"], 1000)
+            self.assertEqual(initial["fetchedAt"], 1000)
+            self.assertEqual(host.portfolio("abc,xyz")["fetchedAt"], 1000)
             self.assertEqual(quote.call_count, 2)
             self.assertEqual(minute.call_count, 2)
 

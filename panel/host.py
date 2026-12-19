@@ -1991,6 +1991,7 @@ def _pf_item(sym):
     # 失败时沿用有时间戳的旧分时，超过保留期则只画报价。
     if m.get("points") and (not m["stale"] or time.time() - m["fetchedAt"] / 1000 < PF_KEEP):
         q = dict(q, points=m["points"], preClose=m.get("preClose"),
+                 fetchedAt=min(q["fetchedAt"], m["fetchedAt"]),
                  stale=q["stale"] or m["stale"])
     else:
         q = dict(q, points=[], preClose=q.get("preClose") or q.get("prev"))
