@@ -501,11 +501,15 @@ mod tests {
         let (release, released) = mpsc::channel();
         let (pending, saw_pending) = mpsc::channel();
         let (confirm, confirmed) = mpsc::channel();
+        let (final_ack, saw_final_ack) = mpsc::channel();
         let simulator = thread::spawn(move || {
             let mut seq = 0;
             let mut observed_pending = false;
             let mut acked_first = false;
+            let mut acked_patch = false;
             let mut reconnected = false;
+            let mut pixels = Vec::new();
+            let mut patch_body = Vec::new();
             loop {
                 let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
                 let mut body = Vec::new();
@@ -527,11 +531,26 @@ mod tests {
                         } else if seq == 1 && !acked_first {
                             confirmed.recv_timeout(Duration::from_secs(5)).unwrap();
                             acked_first = true;
+                        } else if seq == 2 && !acked_patch {
+                            // Apply the pending tile only when the simulated device ACKs it.
+                            for (i, pixel) in patch_body[8..].chunks_exact(2).enumerate() {
+                                let index = i / TILE_W * WIDTH + i % TILE_W;
+                                pixels[index] = u16::from_le_bytes([pixel[0], pixel[1]]);
+                            }
+                            for (i, &pixel) in pixels.iter().enumerate() {
+                                let expected = if i % WIDTH < TILE_W && i / WIDTH < TILE_H {
+                                    0xf800
+                                } else {
+                                    0x001f
+                                };
+                                assert_eq!(pixel, expected, "final display pixel {i}");
+                            }
                         }
                     }
                     "/api/frame" if seq == 0 => {
                         assert!(body.chunks_exact(3).all(|pixel| pixel == [255, 0, 0]));
                         assert_eq!(body.len(), WIDTH * HEIGHT * 3);
+                        pixels.resize(WIDTH * HEIGHT, 0x001fu16);
                         blocking.send(()).unwrap();
                         released.recv_timeout(Duration::from_secs(5)).unwrap();
                         seq = 1;
@@ -566,7 +585,7 @@ mod tests {
                         );
                         assert_eq!(body.len(), 8 + TILE_W * TILE_H * 2);
                         assert_eq!(&body[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
-                        assert!(body[8..].chunks_exact(2).all(|px| px == [0, 0xf8]));
+                        patch_body = body;
                         seq = 2;
                         queued = true;
                     }
@@ -589,9 +608,14 @@ mod tests {
                 });
                 req.respond(tiny_http::Response::from_string(status.to_string())).unwrap();
                 if seq == 2 && !queued {
-                    // The renderer publishes nothing else. A new session must
-                    // recover the worker's latest snapshot as a full frame.
-                    reconnected = true;
+                    if acked_patch {
+                        // The next request must be an idle claim. Then change the session
+                        // to check recovery independently of same-page convergence.
+                        reconnected = true;
+                    } else {
+                        acked_patch = true;
+                        final_ack.send(Instant::now()).unwrap();
+                    }
                 }
                 if seq == 3 && !queued {
                     break;
@@ -607,14 +631,17 @@ mod tests {
         let buffer_address = || worker.state.snapshots.lock().unwrap().latest.as_ref()
             .unwrap().bytes.as_ptr();
         let before = buffer_address();
-        for color in [Color::GREEN, Color::WHITE, Color::BLACK, Color::BLUE] {
+        let publish_tile = |worker: &mut Worker, surface: &mut Surface, color| {
             let mut paint = Paint::default();
             paint.set_color(color);
             surface.canvas().draw_rect(
                 Rect::from_xywh(0.0, 0.0, TILE_W as f32, TILE_H as f32),
                 &paint,
             );
-            worker.publish(&mut surface, 0);
+            worker.publish(surface, 0);
+        };
+        for color in [Color::GREEN, Color::WHITE, Color::BLACK] {
+            publish_tile(&mut worker, &mut surface, color);
         }
         let snapshots = worker.state.snapshots.lock().unwrap();
         assert_eq!(snapshots.latest.as_ref().unwrap().bytes.as_ptr(), before);
@@ -622,7 +649,14 @@ mod tests {
         drop(snapshots);
         release.send(()).unwrap();
         saw_pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        let frozen_at = Instant::now();
+        publish_tile(&mut worker, &mut surface, Color::BLUE);
+        thread::sleep(Duration::from_millis(180));
         confirm.send(()).unwrap();
+        let drained_at = saw_final_ack.recv_timeout(Duration::from_secs(5))
+            .expect("same-page patch did not drain");
+        eprintln!("ack_wait={ack_wait}: final /api/patch ACK after {:.1} ms, {} BGR565 pixels matched",
+                  drained_at.duration_since(frozen_at).as_secs_f64() * 1000.0, WIDTH * HEIGHT);
         simulator.join().unwrap();
         let stopped = Instant::now();
         drop(worker);
