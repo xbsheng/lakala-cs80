@@ -63,10 +63,20 @@ class Host(BaseHTTPRequestHandler):
         server = self.server
         submitting = self.path in ("/api/frame", "/api/patch")
         assert submitting or self.path == "/api/push/claim", self.path
+        wait_seq = self.headers.get("X-CS80-Wait-Ack")
+        if wait_seq is not None:
+            assert not submitting
+            with server.state_lock:
+                delay = server.ack_at - time.monotonic() if wait_seq == str(server.seq) else 0
+            if delay > 0:
+                time.sleep(min(delay, 0.25))
         with server.state_lock:
-            pending = server.seq if time.monotonic() < server.ack_at else None
+            now = time.monotonic()
+            pending = server.seq if now < server.ack_at else None
             if pending is None and server.seq:
                 server.completed = server.seq
+                if not submitting:
+                    server.reports.setdefault(server.seq, now)
             if submitting:
                 assert pending is None
                 assert self.headers["X-CS80-Session"] == "simulated"
@@ -79,11 +89,12 @@ class Host(BaseHTTPRequestHandler):
                     assert len(body) == 4 + tiles * 1028
                 server.seq += 1
                 pending = server.seq
-                server.ack_at = time.monotonic() + server.post_delay + server.ack_delay
+                server.ack_at = now + server.post_delay + server.ack_delay
+                server.ack_times[server.seq] = (now, server.ack_at)
             value = {"session": "simulated", "ready": True, "accepted": server.seq,
                      "pending": pending, "completed": server.completed,
                      "need_full": server.completed is None, "lease": "fixture",
-                     "queued": submitting}
+                     "queued": submitting, "ack_wait": True}
         if submitting:
             time.sleep(server.post_delay)
         self.reply(value)
@@ -101,6 +112,7 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
         server.layout = layout
         server.state_lock = threading.Lock()
         server.seq, server.completed, server.ack_at = 0, None, 0
+        server.ack_times, server.reports = {}, {}
         server.post_delay, server.ack_delay = post_delay, ack_delay
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -137,6 +149,7 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
                         pass
                 time.sleep(0.05)
         finally:
+            cutoff = time.monotonic()
             process.terminate()
             _, status, usage = os.wait4(process.pid, 0)
             process.returncode = os.waitstatus_to_exitcode(status)
@@ -153,10 +166,21 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
                 _, stage, value = line.split()
                 samples[stage].append(int(value))
         assert samples["render"] and samples["http_submit"] and samples["ack_observed"]
+        with server.state_lock:
+            for seq, (accepted, ack_at) in server.ack_times.items():
+                if ack_at > cutoff:
+                    continue
+                samples["simulated_ack"].append(round((ack_at - accepted) * 1_000_000))
+                reported = server.reports.get(seq)
+                if reported is not None and reported <= cutoff:
+                    samples["simulated_ack_report_delay"].append(round((reported - ack_at) * 1_000_000))
     rss_mib = usage.ru_maxrss / (1024**2 if sys.platform == "darwin" else 1024)
     return {
         "case": f"{'animation' if animated else 'static'}/preview={preview}",
         "load": os.getloadavg()[0], "wall_s": round(wall, 2),
+        "measurement_s": round(cutoff - started, 3),
+        "simulated_acks_per_second": round(len(samples["simulated_ack"]) / (cutoff - started), 3),
+        "client_acks_observed_per_second": round(len(samples["ack_observed"]) / wall, 3),
         "cpu_percent": round(100 * (usage.ru_utime + usage.ru_stime) / wall, 2),
         "peak_rss_mib": round(rss_mib, 2),
         "first_png_ms": round(preview_ms, 2) if preview_ms is not None else None,

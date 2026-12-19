@@ -708,6 +708,7 @@ class Device:
         self._source_deadline = 0.0
         self._source_epoch = 0
         self._saver_token = None
+        self._ack_waiting = False
         if not no_device:
             threading.Thread(target=self._writer, daemon=True).start()
             threading.Thread(target=self._supervise, daemon=True).start()
@@ -724,6 +725,7 @@ class Device:
         self._need_full = True
         if self._pending_frame and not self._pending_frame.started:
             self._fail_frame_locked()
+        self._q_lock.notify_all()
 
     def _expire_source_locked(self, now):
         if self._source and now >= self._source_deadline:
@@ -731,7 +733,7 @@ class Device:
             if not self._saver_token:
                 self._switch_source_locked()
 
-    def claim_source(self, source, source_id):
+    def claim_source(self, source, source_id, wait_seq=None):
         with self._q_lock:
             if self.status.get("device") == "none":
                 return dict(self._frame_status_locked(), lease=None)
@@ -747,7 +749,21 @@ class Device:
             if owns:
                 self._source_deadline = now + self.SOURCE_TTL
             lease = self._lease_locked() if owns and not self._saver_token else None
-            return dict(self._frame_status_locked(), lease=lease)
+            may_wait = bool(lease and source == "rust" and not self._ack_waiting)
+            pending = self._pending_frame
+            if may_wait and pending and pending.seq == wait_seq:
+                epoch = self._source_epoch
+                self._ack_waiting = True
+                try:
+                    self._q_lock.wait_for(
+                        lambda: self._pending_frame is not pending or self._source_epoch != epoch,
+                        timeout=0.25,
+                    )
+                finally:
+                    self._ack_waiting = False
+                if self._source_epoch != epoch or self.status.get("device") == "none":
+                    lease = None
+            return dict(self._frame_status_locked(), lease=lease, ack_wait=may_wait)
 
     def start_saver(self):
         with self._q_lock:
@@ -3628,7 +3644,9 @@ class Handler(BaseHTTPRequestHandler):
             source_id = self.headers.get("X-CS80-Client", "")
             if source not in ("rust", "browser") or not re.fullmatch(r"[a-z0-9-]{1,80}", source_id):
                 return self._send(400, {"error": "invalid push source"})
-            return self._send(200, self.device.claim_source(source, source_id))
+            wait = self.headers.get("X-CS80-Wait-Ack", "")
+            wait_seq = int(wait) if source == "rust" and re.fullmatch(r"[0-9]{1,20}", wait) else None
+            return self._send(200, self.device.claim_source(source, source_id, wait_seq))
         if url.path == "/api/frame":
             body = self.rfile.read(n)
             if len(body) != n or len(body) != 800 * 1280 * 3:

@@ -19,7 +19,8 @@ pub struct Push {
     prev_seq: Option<u64>,
     ack_started: Option<std::time::Instant>,
     available: bool,
-    pending: bool,
+    pending: Option<u64>,
+    ack_wait: bool,
     session: String,
     client_id: String,
     lease: String,
@@ -43,6 +44,8 @@ struct FrameStatus {
     need_full: bool,
     queued: Option<bool>,
     lease: Option<String>,
+    #[serde(default)]
+    ack_wait: bool,
 }
 
 impl Push {
@@ -61,7 +64,8 @@ impl Push {
             prev_seq: None,
             ack_started: None,
             available: false,
-            pending: false,
+            pending: None,
+            ack_wait: false,
             session: String::new(),
             client_id: format!("{}-{started}", std::process::id()),
             lease: String::new(),
@@ -84,13 +88,19 @@ impl Push {
         self.ack_started = None;
     }
 
-    fn claim(&self) -> Result<FrameStatus> {
-        Ok(self.agent
+    fn wait_seq(&self) -> Option<u64> {
+        self.pending.filter(|seq| self.ack_wait && Some(*seq) == self.prev_seq)
+    }
+
+    fn claim(&self, wait_seq: Option<u64>) -> Result<FrameStatus> {
+        let mut request = self.agent
             .post(&format!("{}/api/push/claim", self.host))
             .set("X-CS80-Source", "rust")
-            .set("X-CS80-Client", &self.client_id)
-            .send_bytes(&[])?
-            .into_json()?)
+            .set("X-CS80-Client", &self.client_id);
+        if let Some(seq) = wait_seq {
+            request = request.set("X-CS80-Wait-Ack", &seq.to_string());
+        }
+        Ok(request.send_bytes(&[])?.into_json()?)
     }
 
     pub fn push_once(&mut self, surface: &mut Surface) -> bool {
@@ -113,7 +123,7 @@ impl Push {
     /// The host assigns a sequence on enqueue. It can serve as a delta base
     /// only once the sidecar confirms the same sequence.
     pub fn push(&mut self, surface: &mut Surface) -> bool {
-        if !self.poll() {
+        if !self.poll(None) {
             return false;
         }
         let pixmap = surface.peek_pixels().expect("raster pixels");
@@ -123,13 +133,13 @@ impl Push {
         )
     }
 
-    fn poll(&mut self) -> bool {
+    fn poll(&mut self, wait_seq: Option<u64>) -> bool {
         if self.backing_off() {
             self.available = false;
             return false;
         }
         let started = perf::start();
-        let status = self.claim();
+        let status = self.claim(wait_seq);
         perf::elapsed("http_claim", started);
         let status = match status {
             Ok(status) => status,
@@ -141,7 +151,8 @@ impl Push {
         };
         self.ok_reset();
         self.available = status.ready && status.lease.is_some();
-        self.pending = status.pending.is_some();
+        self.pending = status.pending;
+        self.ack_wait = status.ack_wait;
         let Some(lease) = status.lease else {
             return false;
         };
@@ -222,7 +233,7 @@ impl Push {
             Ok(Some(seq)) => {
                 self.prev_seq = Some(seq);
                 self.ack_started = started;
-                self.pending = true;
+                self.pending = Some(seq);
                 std::mem::swap(&mut self.scratch, &mut self.prev);
                 true
             }
@@ -275,17 +286,22 @@ impl Push {
 
 }
 
-#[derive(Clone)]
 struct Snapshot {
     serial: u64,
     layout: u64,
-    bytes: Arc<Vec<u8>>,
+    bytes: Vec<u8>,
     bgra: bool,
 }
 
 #[derive(Default)]
+struct Snapshots {
+    latest: Option<Snapshot>,
+    spare: Vec<u8>,
+}
+
+#[derive(Default)]
 struct WorkerState {
-    latest: Mutex<Option<Snapshot>>,
+    snapshots: Mutex<Snapshots>,
     available: AtomicBool,
     stopping: AtomicBool,
 }
@@ -293,7 +309,6 @@ struct WorkerState {
 pub struct Worker {
     state: Arc<WorkerState>,
     thread: Option<JoinHandle<()>>,
-    buffers: Vec<Arc<Vec<u8>>>,
     serial: u64,
 }
 
@@ -307,7 +322,7 @@ impl Worker {
             let mut processed = None;
             let mut layout = None;
             while !shared.stopping.load(Ordering::Acquire) {
-                let ready = push.poll();
+                let ready = push.poll(push.wait_seq());
                 if shared.available.swap(push.available, Ordering::Relaxed) != push.available {
                     renderer.unpark();
                 }
@@ -318,23 +333,36 @@ impl Worker {
                 // no queue lock while converting or diffing. HTTP only needs
                 // the converted body, so release the snapshot before posting.
                 if ready {
-                    let latest = shared.latest.lock().unwrap().clone();
+                    let latest = shared.snapshots.lock().unwrap().latest.take_if(|frame| {
+                        push.prev_seq.is_none() || processed != Some(frame.serial)
+                    });
                     if let Some(frame) = latest {
                         if layout != Some(frame.layout) {
                             layout = Some(frame.layout);
                             push.reset_base();
                         }
-                        if push.prev_seq.is_none() || processed != Some(frame.serial) {
-                            let path = push.prepare_pixels(&frame.bytes, frame.bgra);
-                            let serial = frame.serial;
-                            drop(frame);
-                            if path.is_none_or(|path| push.submit(path)) {
-                                processed = Some(serial);
+                        let path = push.prepare_pixels(&frame.bytes, frame.bgra);
+                        let serial = frame.serial;
+                        {
+                            let mut snapshots = shared.snapshots.lock().unwrap();
+                            if snapshots.latest.is_some() {
+                                snapshots.spare = frame.bytes;
+                            } else {
+                                // Keep the latest frame for static reconnects.
+                                snapshots.latest = Some(frame);
                             }
+                        }
+                        if path.is_none_or(|path| push.submit(path)) {
+                            processed = Some(serial);
                         }
                     }
                 }
-                let delay = if push.available && push.pending {
+                // An ACK-capable Host waits on its condition variable while
+                // this exact sequence is pending. Legacy Hosts still poll.
+                if push.available && push.wait_seq().is_some() {
+                    continue;
+                }
+                let delay = if push.available && push.pending.is_some() {
                     Duration::from_millis(100)
                 } else {
                     Duration::from_secs(1)
@@ -342,7 +370,7 @@ impl Worker {
                 thread::park_timeout(delay);
             }
         });
-        Self { state, thread: Some(thread), buffers: Vec::new(), serial: 0 }
+        Self { state, thread: Some(thread), serial: 0 }
     }
 
     pub fn available(&self) -> bool {
@@ -353,27 +381,26 @@ impl Worker {
         let started = perf::start();
         let pixmap = surface.peek_pixels().expect("raster pixels");
         let bytes = pixmap.bytes().expect("pixels");
-        // Only the latest slot and one in-flight conversion can hold older buffers.
-        // Keep a third buffer for the producer while it replaces the latest.
-        let buffer = match self.buffers.iter_mut().find(|buf| Arc::strong_count(buf) == 1) {
-            Some(buffer) => {
-                Arc::get_mut(buffer).unwrap().copy_from_slice(bytes);
-                Arc::clone(buffer)
-            }
-            None => {
-                perf::buffer(bytes.len());
-                let buffer = Arc::new(bytes.to_vec());
-                self.buffers.push(Arc::clone(&buffer));
-                buffer
-            }
-        };
         self.serial += 1;
-        *self.state.latest.lock().unwrap() = Some(Snapshot {
-            serial: self.serial,
-            layout,
-            bytes: buffer,
-            bgra: pixmap.info().color_type() == ColorType::BGRA8888,
-        });
+        {
+            // Reuse the latest slot unless the worker took it for conversion.
+            // The spare covers that overlap, so at most two pixels buffers live.
+            let mut snapshots = self.state.snapshots.lock().unwrap();
+            let mut buffer = snapshots.latest.take().map(|frame| frame.bytes)
+                .unwrap_or_else(|| std::mem::take(&mut snapshots.spare));
+            if buffer.len() == bytes.len() {
+                buffer.copy_from_slice(bytes);
+            } else {
+                perf::buffer(bytes.len());
+                buffer.extend_from_slice(bytes);
+            }
+            snapshots.latest = Some(Snapshot {
+                serial: self.serial,
+                layout,
+                bytes: buffer,
+                bgra: pixmap.info().color_type() == ColorType::BGRA8888,
+            });
+        }
         perf::elapsed("snapshot_copy", started);
         self.thread.as_ref().unwrap().thread().unpark();
     }
@@ -457,6 +484,12 @@ mod tests {
 
     #[test]
     fn slow_submit_coalesces_burst_and_recovers_after_reconnect() {
+        for ack_wait in [false, true] {
+            check_slow_submit(ack_wait);
+        }
+    }
+
+    fn check_slow_submit(ack_wait: bool) {
         use serde_json::json;
         use skia_safe::{Color, Paint, Rect};
         use std::sync::mpsc;
@@ -467,23 +500,33 @@ mod tests {
         let (blocking, blocked) = mpsc::channel();
         let (release, released) = mpsc::channel();
         let (pending, saw_pending) = mpsc::channel();
-        let confirmed = Arc::new(AtomicBool::new(false));
-        let can_confirm = Arc::clone(&confirmed);
+        let (confirm, confirmed) = mpsc::channel();
         let simulator = thread::spawn(move || {
             let mut seq = 0;
             let mut observed_pending = false;
+            let mut acked_first = false;
             let mut reconnected = false;
             loop {
                 let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
                 let mut body = Vec::new();
                 req.as_reader().read_to_end(&mut body).unwrap();
-                let ack = can_confirm.load(Ordering::Acquire);
                 let mut queued = false;
                 match req.url() {
                     "/api/push/claim" => {
-                        if seq == 1 && !ack && !observed_pending {
+                        if seq == 1 && !observed_pending {
+                            let wait = req.headers().iter()
+                                .find(|h| h.field.equiv("X-CS80-Wait-Ack"))
+                                .map(|h| h.value.as_str());
+                            assert_eq!(wait, ack_wait.then_some("1"));
                             pending.send(()).unwrap();
                             observed_pending = true;
+                            if ack_wait {
+                                confirmed.recv_timeout(Duration::from_secs(5)).unwrap();
+                                acked_first = true;
+                            }
+                        } else if seq == 1 && !acked_first {
+                            confirmed.recv_timeout(Duration::from_secs(5)).unwrap();
+                            acked_first = true;
                         }
                     }
                     "/api/frame" if seq == 0 => {
@@ -514,7 +557,7 @@ mod tests {
                         queued = true;
                     }
                     "/api/patch" => {
-                        assert!(observed_pending && ack);
+                        assert!(acked_first);
                         assert_eq!(seq, 1);
                         assert_eq!(
                             req.headers().iter().find(|h| h.field.equiv("X-CS80-Base"))
@@ -531,7 +574,7 @@ mod tests {
                 }
                 let completed = if reconnected {
                     (seq == 3 && !queued).then_some(3)
-                } else if ack && seq > 0 {
+                } else if acked_first && seq > 0 {
                     Some(if queued { seq - 1 } else { seq })
                 } else {
                     None
@@ -540,7 +583,8 @@ mod tests {
                     "session": if reconnected { "restored" } else { "test" },
                     "lease": "lease", "ready": true, "accepted": seq,
                     "completed": completed,
-                    "pending": (queued || (seq == 1 && !ack)).then_some(seq),
+                    "pending": (queued || (seq == 1 && !acked_first)).then_some(seq),
+                    "ack_wait": ack_wait,
                     "need_full": seq == 0 || (reconnected && completed.is_none()), "queued": queued,
                 });
                 req.respond(tiny_http::Response::from_string(status.to_string())).unwrap();
@@ -560,6 +604,9 @@ mod tests {
         surface.canvas().clear(Color::RED);
         worker.publish(&mut surface, 0);
         blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        let buffer_address = || worker.state.snapshots.lock().unwrap().latest.as_ref()
+            .unwrap().bytes.as_ptr();
+        let before = buffer_address();
         for color in [Color::GREEN, Color::WHITE, Color::BLACK, Color::BLUE] {
             let mut paint = Paint::default();
             paint.set_color(color);
@@ -569,10 +616,13 @@ mod tests {
             );
             worker.publish(&mut surface, 0);
         }
-        assert!(worker.buffers.len() <= 3);
+        let snapshots = worker.state.snapshots.lock().unwrap();
+        assert_eq!(snapshots.latest.as_ref().unwrap().bytes.as_ptr(), before);
+        assert!(snapshots.spare.is_empty());
+        drop(snapshots);
         release.send(()).unwrap();
         saw_pending.recv_timeout(Duration::from_secs(5)).unwrap();
-        confirmed.store(true, Ordering::Release);
+        confirm.send(()).unwrap();
         simulator.join().unwrap();
         let stopped = Instant::now();
         drop(worker);
