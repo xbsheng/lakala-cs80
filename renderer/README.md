@@ -3,6 +3,64 @@
 > 状态：P0–P5 完成。Linux 设备端已切换到 `cs80-renderer`；`cs80-kiosk` 保留为回退。
 > 分支：`feat/rust-skia-renderer`
 
+## 本地启动与预览
+
+在 macOS 或 Linux 的仓库根目录运行。启动后打开 `http://127.0.0.1:8787/`。
+
+| 模式 | 命令 | 依赖和就绪条件 |
+|---|---|---|
+| 仅编辑 | `./cs80 start --no-device` | Python 3.8+。Host 返回 `no_device: true`，支持编辑和保存布局 |
+| 编辑与 PNG 预览 | `./cs80 start --preview` | Python Host 和 Rust release 二进制。Host 就绪且 renderer 返回首张 PNG，`push_enabled: false` |
+| Rust 设备推送 | `./cs80 start` | Python Host、Rust release 二进制和 `panel/qdc1`。缺少 sidecar 时用 macOS `clang` 或 Linux `cc` 编译。设备需单独确认在线和 ACK |
+| 浏览器设备推送 | `./cs80 start --chrome` | macOS Chrome 或 Edge、Python Host 和 `panel/qdc1`。保持应用窗口打开 |
+
+`--no-device --preview` 也可开启无 USB 预览。仅编辑模式下，内置组件用浏览器画布预览，Rust 自定义页需要切到预览模式。
+构建 renderer 用 `cargo build --manifest-path renderer/Cargo.toml --locked --release --features skia-safe/webp`。WebP 功能用于 RunCat 资源。
+`PORT` 和 `PREVIEW_PORT` 分别指定 Host 和预览端口，默认 8787 和 8788，配置会传给编辑器。启动器只监听 loopback。
+
+- 用 `./cs80 status` 查看进程、HTTP 就绪、在线状态及最近完成序号。真机是否出画面还需查看屏幕。推送时在 `GET /api/push/status` 检查 `ready=true`、来源及 `completed`。
+- 端口冲突会在启动时报告。用不同的 `PORT` / `PREVIEW_PORT`，或从服务原有的管理入口停止占用者。
+- 模式切换用 `./cs80 restart --no-device` 或 `./cs80 restart --preview`。启动失败看 `./cs80 logs`，日志在 `~/.cs80_panel/log/`。首次升级前用旧 checkout 的 `./cs80 stop` 清理旧进程和 PID 文件。
+- 独立运行 Python 编辑器可用 `python3 panel/host.py --no-device`。回退本地 Rust 推屏时可先执行 `./cs80 stop`，再用 `./cs80 start --chrome`。Linux 设备部署的 Chromium 回退见第 9 节。
+
+### 预览 HTTP API
+
+- `GET /health` 返回 `ok`、`frame`、`push_enabled` 和进程 `pid`。`frame: "pending"` 表示监听已建立，首张图仍在绘制。Host 健康检查路径为 `GET /api/health`。
+- `GET /preview.png` 返回活动页 PNG。预览指定页面时同时传入 URL 编码的 `page` 和 `revision`，值来自 Host 的 `GET /api/layout` 中的页面 ID 和 `layoutRevision`。
+- HTTP 200 返回 PNG，202 表示指定版本仍在同步或出图，404 表示当前版本没有该页。只提供一个参数会得到 400。按页请求核对 `X-CS80-Preview-Page` 和 `X-CS80-Layout-Revision`，防止切页时显示旧图。
+
+### 跟 main 的固件差异
+
+[Issue #4](https://github.com/xbsheng/lakala-cs80/issues/4) 记录将 `dsi_pclk_rate` 从 100 提到 200 后中间灰闪改善。
+`main` 的一键刷机默认在内存中打 200 补丁，`--pclk 100` 关闭。指纹匹配的派生镜像也可应用，包括更换过等待页的镜像。
+[main 固件说明](https://github.com/xbsheng/lakala-cs80/blob/b5d91f021c313241be85b77566daaa53199b333b/docs/firmware.md#L269-L313)
+
+Rust/Skia 分支的一键刷机仍使用仓库内的 0.3.0 APP，默认时钟字节为 100。阶段 5 的启动与服务改动保留该流程、固件二进制和 QDC1 协议。灰闪、长时可靠性与实机链路留待设备验收。
+
+## Host 服务迁移
+
+| 部件 | 职责与兼容契约 |
+|---|---|
+| Python Host | 提供编辑器静态文件、`GET/PUT /api/layout`、`/api/data/*`、设备状态和控制。保存布局，缓存数据，持有 sidecar，处理屏保、音频、亮度及推屏仲裁 |
+| Rust renderer | 读取布局、缓存数据并用 Skia 出图。通过 `/api/push/claim` 取得会话和租约，使用 `/api/frame` 和 `/api/patch` 提交。支持条件 ACK 等待和旧 Host 的轮询回退。预览走独立 HTTP 端口 |
+| C `qdc1` | 以 stdin 接收 Host 命令，通过 stdout 返回事件和 ACK。负责 QDC1 设备 I/O，协议定义见 [protocol.md](../docs/protocol.md) |
+| Rust `cs80-web-build` | 可选静态资源版本计算，接收一个资源目录路径，向 stdout 输出最新文件 mtime 的舍入毫秒值。Host 继续管理两秒缓存，在 `/api/status` 的 `build` 和 HTML、JS 资源查询参数 `?v=` 中复用该值 |
+
+先验证无设备启动，再用同一组 HTTP 用例对照静态资源版本后端。版本扫描沿用文件链接、忽略目录链接和失效链接的规则，也保留空目录版本 `0`。布局版本继续由 `layoutRevision` 标识。后续迁移可先选择独立只读接口，对齐现有契约后再考虑布局写入或推屏仲裁。
+
+在本地构建并试用 Rust 版本扫描：
+
+```sh
+mkdir -p renderer/target
+rustc --edition=2021 -O -C strip=symbols panel/web_build.rs -o renderer/target/cs80-web-build
+CS80_WEB_BUILD_TOOL="$PWD/renderer/target/cs80-web-build" ./cs80 restart --no-device
+python3 renderer/tests/web_build_http.py
+```
+
+Rust helper 只依赖标准库。它在版本缓存到期并收到请求时按需执行，无常驻进程或监听端口。若执行失败、输出无效或超过 500 ms，Host 记录一条日志并立即用 Python 扫描，直到下次重启。主动回退用 `env -u CS80_WEB_BUILD_TOOL ./cs80 restart --no-device`，原本使用预览或推屏时用对应模式保存本地用法。
+
+macOS arm64 的小型离线文件树契约测试中，Python 的 Host 启动加首轮 HTTP 校验为 211 ms，采样 RSS 41.9 MiB。Rust helper 约 368 KiB，对应 217 ms 和 42.0 MiB。两项均为单次采样，耗时包括 Python 启动和请求，RSS 为 Host 进程采样。Rust 在缓存未命中时多启动一个短进程，默认继续使用 Python。
+
 ## 1. 目标与非目标
 
 **目标**
@@ -50,7 +108,7 @@ pub trait Page {
 - layout schema 从 `{type:"custom", module:"pages/stock.js"}` 迁移到
   `{type:"rust", page:"stock", config:{...}}`；`host.py`/编辑器要兼容旧 schema（P4）。
 - 编辑器不再执行自定义页面 JS；自定义页面 tab 显示 Rust renderer 的
-  `GET /preview.png?page=stock&config=...` 预览图，并编辑 config JSON。
+  `GET /preview.png?page=stockpage&revision=…` 预览图，并编辑 config JSON。
 - 页面注册表是静态的（编译期），不是运行时用户上传代码；以后要动态加载，
   再考虑 `.so`/WASM 插件 ABI。
 
@@ -187,9 +245,7 @@ cargo build --release
 ./target/release/cs80-renderer
 ```
 
-当前 `src/main.rs` 是 **P1 纵切**：读 layout（本地/`/api/layout`）、按 `needs` 拉
-`/api/data/*`、渲染 `clock_dial` + `ha`、输出 `/preview.png`，并可选 `--push` 推真机。
-其余组件暂时画 placeholder；P2/P3 逐步替换。
+P1 纵切使用本地布局或 `/api/layout`，按 `needs` 拉取 `/api/data/*`，渲染 `clock_dial` 和 `ha`，生成预览并验证推帧。
 
 ### P0 实测
 
@@ -245,14 +301,14 @@ cargo run --release -- --layout test-layout.json --push --preview-port 0 --fps 1
 | CPU | 约 **8–10% 单核**（整页含 news/stock/HA/runCat，10 Hz） |
 | 设备链路 | `/api/frame` 首次、`/api/patch` **10 Hz**；`session=1`、`last=patch`、`ok=1` |
 | 卡顿验证 | 连续 3 分钟采样，patch 最大间隔 **0.41 s**，无 >1.2 s 的冻结 |
-| 预览 | `http://<host>:8788/preview.png`；`/preview/page?page=stockpage` 可预览自定义页 |
-| 浏览器 | `cs80-kiosk` 已 stop + disable；编辑器健康检查发现 8788 后自动暂停 pusher |
+| 预览 | `http://<host>:8788/preview.png` |
+| 浏览器 | 本机记录中 `cs80-kiosk` 已停用 |
 
 **编辑器**
 
 - grid 组件仍是浏览器 JS 预览 + 属性面板；设备端 Rust。
-- 自定义页面预览改为 Rust `preview/page` + `preview.png`，不再执行 `pages/*.js` 的 `draw`。
-- 浏览器 pusher 启动时探测 `:8788/health`；Rust renderer 在跑就暂停，避免双端抢 USB。
+- 自定义页面通过 Rust `/preview.png?page=…&revision=…` 预览。
+- 设备模式下 Host 用 `/api/push/claim` 仲裁推屏来源，Rust 优先于浏览器，屏保按租约接管。
 - `pages/stock.js` 只保留给旧 Chromium kiosk 回退；Rust 设备用 `pages/stock.rs`。
 
 **切换/回退**
@@ -279,7 +335,7 @@ sudo systemctl enable --now cs80-kiosk
 
 ## 10. macOS
 
-macOS（arm64）上已实测：构建、单帧出图、`/preview.png`、`/preview/page`、live host 取数、
+macOS（arm64）上已实测：构建、单帧出图、`/preview.png`、live host 取数、
 **真机推帧**（`device=up`、`patch ok=1`、`wire` 约 2–5 KB/帧、`wait_ms` 2–3）全部跑通。
 
 **构建前置**（Homebrew）：
@@ -300,11 +356,11 @@ cargo build --release        # 首次走 skia 源码构建，约 10 分钟
 中文 `PingFang SC` / `Hiragino Sans GB`，等宽 `Menlo`；Linux 设备仍用 wqy-zenhei + DejaVu Sans Mono。
 `measureText` 度量会随字体变，Mac 上中文字宽和 Linux 略不同（换行/省略号位置可能差 1–2 px）。
 
-**运行**（host 照常 `python3 panel/host.py`，sidecar 用 macOS 版 `panel/qdc1`）：
+**独立运行**（预览可搭配 `python3 panel/host.py --no-device`，设备推送需设备模式 Host 和 macOS 版 `panel/qdc1`）：
 
 ```bash
 cd renderer
-./target/release/cs80-renderer --preview-port 8788 --fps 10            # 只预览
+./target/release/cs80-renderer --preview-bind 127.0.0.1 --preview-port 8788 --notify-sound off --fps 10
 ./target/release/cs80-renderer --push --preview-port 0 --fps 10        # 推真机
 ./target/release/cs80-renderer --layout test-p3.json --once --out /tmp/x.png
 ```
@@ -365,7 +421,7 @@ curl -fL https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80
   --out cs80_display/no-device
 ```
 
-入口构建并运行 Rust、Python Host、Node 编辑器及预览 HTTP 回归。模拟用例覆盖断线后重建整帧、屏保退出推屏归属与布局往返。截图使用 loopback 临时端口、固定合成行情及资讯、固定上海时间，以及同一份经 SHA-256 校验的 [Noto CJK 字体](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004)。Chromium 等待字体与数据缓存就绪，调用编辑器绘制和 `Pusher.compose`。股票页使用旧版 Canvas 自定义页与对应 Rust 页。Skia 请求页面数据的期间，测试服务器会暂扣响应，以验证冷启动等待。
+入口构建并运行 Rust、Python Host、Node 编辑器及预览 HTTP 回归。macOS 与 Linux 还运行命令行冒烟和静态资源版本契约。模拟用例覆盖断线后重建整帧、屏保退出推屏归属与布局往返。截图使用 loopback 临时端口、固定合成行情及资讯、固定上海时间，以及同一份经 SHA-256 校验的 [Noto CJK 字体](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004)。Chromium 等待字体与数据缓存就绪，调用编辑器绘制和 `Pusher.compose`。股票页使用旧版 Canvas 自定义页与对应 Rust 页。Skia 请求页面数据的期间，测试服务器会暂扣响应，以验证冷启动等待。
 
 `--once --wait-data` 最多等待 10 秒，让活动页的初次取数结束后再写 PNG。已返回的空数据或错误会按组件规则绘制，仍加载超时则退出失败。`--at` 接受 RFC 3339 时间，`TZ` 决定本地时间显示。`--font-file` 为单帧截图指定两个字体角色使用的同一文件。这三个选项限定于无推屏的 `--once` 模式。`CS80_NOTIFY_DEMO=1` 在无推屏的单帧截图中取通知的静止停留帧。
 

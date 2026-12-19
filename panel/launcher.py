@@ -196,6 +196,12 @@ def status(state):
             if not data["no_device"]:
                 push = health(port_number, "/api/push/status")
                 print(f"push: ready={push.get('ready')} source={push.get('source')} completed={push.get('completed')}")
+        if name == "renderer":
+            sample = subprocess.run(["ps", "-p", str(service["pid"]), "-o", "rss=", "-o", "pcpu="],
+                                    capture_output=True, text=True).stdout.split()
+            if len(sample) == 2:
+                rss, cpu = sample
+                print(f"renderer resources: RSS {int(rss) / 1024:.1f} MiB, CPU {cpu}%")
 
 
 def stop(state):

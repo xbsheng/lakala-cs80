@@ -482,13 +482,11 @@ def save_saver_cfg(cfg):
 
 # ---------------- 静态资产版本 ----------------
 _WEB_BUILD = {"at": 0.0, "id": ""}
+_WEB_BUILD_LOCK = threading.Lock()
+_WEB_BUILD_TOOL = os.environ.get("CS80_WEB_BUILD_TOOL")
 
 
-def web_build():
-    """web/ 下所有文件的 mtime 汇总成一个版本号：改了前端，页面自己会重载。"""
-    now = time.time()
-    if now - _WEB_BUILD["at"] < 2 and _WEB_BUILD["id"]:
-        return _WEB_BUILD["id"]
+def _python_web_build():
     stamp = 0.0
     for dirpath, _dirs, names in os.walk(WEB):
         for n in names:
@@ -496,8 +494,31 @@ def web_build():
                 stamp = max(stamp, os.path.getmtime(os.path.join(dirpath, n)))
             except OSError:
                 pass
-    _WEB_BUILD.update(at=now, id=("%.0f" % (stamp * 1000)))
-    return _WEB_BUILD["id"]
+    return "%.0f" % (stamp * 1000)
+
+
+def _scan_web_build():
+    global _WEB_BUILD_TOOL
+    if _WEB_BUILD_TOOL:
+        try:
+            version = subprocess.check_output([_WEB_BUILD_TOOL, WEB], timeout=0.5,
+                                              stderr=subprocess.DEVNULL).strip()
+            if version.isdigit() and len(version) <= 20:
+                return version.decode("ascii")
+            raise ValueError("invalid version")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            print("CS80_WEB_BUILD_TOOL failed. Using the Python asset version until restart.", file=sys.stderr)
+            _WEB_BUILD_TOOL = None
+    return _python_web_build()
+
+
+def web_build():
+    """Return the cached editor asset version shared by status and static files."""
+    with _WEB_BUILD_LOCK:
+        now = time.monotonic()
+        if not _WEB_BUILD["id"] or now - _WEB_BUILD["at"] >= 2:
+            _WEB_BUILD.update(at=now, id=_scan_web_build())
+        return _WEB_BUILD["id"]
 
 
 # ---------------- sidecar ----------------
