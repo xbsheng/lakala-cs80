@@ -1,5 +1,6 @@
 // 设备像素推送：把每个格子的 canvas 拼成整帧 800×1280，只发脏的 32×16 tile。
 import { CELL, H, ROWS, W, COLS, activePage, loadPageModule, state, postBinary } from './core.js';
+import { THEME } from './widgets.js';
 
 const TW = 32;
 const TH = 16;
@@ -31,7 +32,7 @@ export class Pusher {
   async compose(tiles) {
     const ctx = this.ctx;
     const page = activePage();
-    const theme = state.layout.theme || {};
+    const theme = THEME;
     ctx.fillStyle = theme.bg || '#141519';
     ctx.fillRect(0, 0, W, H);
     if (!page) return;
@@ -57,6 +58,12 @@ export class Pusher {
         ctx.fillText('页面绘制报错：' + String(e).slice(0, 80), 40, 60);
       }
       ctx.restore();
+      return;
+    }
+    if (page.type !== 'grid') {
+      ctx.fillStyle = '#ffd7d7';
+      ctx.font = '400 24px -apple-system, sans-serif';
+      ctx.fillText(page.type === 'rust' ? '此画布需要 Rust renderer' : '不支持的画布类型', 40, 60);
       return;
     }
     for (const w of page.widgets) {
