@@ -7,6 +7,7 @@ pub mod github;
 pub mod ha;
 pub mod holiday;
 pub mod kline;
+pub mod local_uptime;
 pub mod music;
 pub mod news;
 pub mod note;
@@ -48,6 +49,7 @@ pub fn needs(w: &Widget) -> Vec<Need> {
         "music" => music::needs(&w.config),
         "timer" => timer::needs(&w.config),
         "note" => note::needs(&w.config),
+        "local_uptime" => local_uptime::needs(),
         "holiday" => holiday::needs(&w.config),
         "ha" => ha::needs(&w.config),
         "agent" => agent::needs(&w.config),
@@ -77,6 +79,7 @@ pub fn draw(w: &Widget, c: &mut Canvas2D, data: &Value, t: &Theme, assets: &mut 
         "music" => music::draw(c, r, &w.config, data, t),
         "timer" => timer::draw(c, r, &w.config, data, t),
         "note" => note::draw(c, r, &w.config, data, t),
+        "local_uptime" => local_uptime::draw(c, r, &w.config, data, t),
         "holiday" => holiday::draw(c, r, &w.config, data, t),
         "ha" => ha::draw(c, r, &w.config, data, t),
         "agent" => agent::draw(c, r, &w.config, data, t, assets),

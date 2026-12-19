@@ -1,5 +1,6 @@
 // 常量 + 状态 + API + 数据调度
 import { WIDGETS, newsRotateSeconds } from './widgets.js';
+import { resolveTheme } from './theme.js';
 
 export const COLS = 5;
 export const ROWS = 8;
@@ -85,7 +86,7 @@ function saveDataCache(cache) {
   }
 }
 
-export async function saveLayout() {
+export async function saveLayout(theme = state.layout.theme) {
   const pages = state.layout.pages.map((page) => {
     if (page.type !== 'grid' || !Array.isArray(page.widgets)) return page;
     const widgets = page.widgets.map((widget) => {
@@ -97,12 +98,22 @@ export async function saveLayout() {
   const { layoutRevision } = await api('/api/layout', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...state.layout, pages }),
+    body: JSON.stringify({ ...state.layout, theme, pages }),
   });
   return layoutRevision;
 }
 
 export const pages = () => (state.layout ? state.layout.pages : []);
+let themeConfig;
+let theme = resolveTheme();
+export function layoutTheme() {
+  const config = state.layout?.theme;
+  if (config !== themeConfig) {
+    themeConfig = config;
+    theme = resolveTheme(config);
+  }
+  return theme;
+}
 export const activePage = () => {
   if (!state.layout) return null;
   const find = (id) => state.layout.pages.find((p) => p.id === id);
@@ -259,7 +270,15 @@ export function startDataLoop(onChange) {
   refreshData = tick;
   tick();
   setInterval(tick, 500);
-  return { invalidate: tick, invalidatePage: tick };
+  function refresh(target) {
+    const need = WIDGETS[target.type]?.needs;
+    if (!need) return;
+    const entry = cache.get(requestPath(need, target.config || {}));
+    if (entry) entry.completed = -Infinity;
+    return tick();
+  }
+
+  return { invalidate: tick, invalidatePage: tick, refresh };
 }
 
 /** 设备镜像状态轮询；session 变化（sidecar 重连）时回调，用于整帧重推 */

@@ -18,6 +18,7 @@ from urllib.parse import parse_qs, urlsplit
 
 from PIL import Image, ImageChops, ImageFilter, ImageStat
 from playwright.sync_api import sync_playwright
+from phase6_editor import exercise_editor
 
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = Path(__file__).resolve().parent
@@ -27,7 +28,8 @@ ZONE = "Asia/Shanghai"
 STAMP = int(datetime.fromisoformat(AT).timestamp()) * 1000 - 5000
 FONT_SHA256 = "2c76254f6fc379fddfce0a7e84fb5385bb135d3e399294f6eeb6680d0365b74b"
 SIZE = (800, 1280)
-ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png", ".svg": "image/svg+xml"}
+ASSET_TYPES = {".js": "text/javascript; charset=utf-8", ".png": "image/png",
+               ".svg": "image/svg+xml", ".json": "application/json"}
 LONG_CN = "这是一条用于验证窄组件裁切和长中文排版的固定测试标题" * 5
 
 
@@ -48,6 +50,12 @@ NOTIFICATION = {"id": "notification", "type": "grid", "widgets": [
 ]}
 NEWS = {"fetchedAt": STAMP, "baidu": [{"title": LONG_CN, "hot": 12345}],
         "weibo": [{"title": "第二个来源 " + LONG_CN, "hot": 9832}]}
+UPTIME = {"fetchedAt": STAMP, "seconds": 780}
+UPTIME_PAGE = {"id": "themed", "type": "grid", "widgets": [
+    widget("uptime", "local_uptime", [0, 0, 2, 1], unit="min"),
+]}
+PARTIAL_THEME = {"bg": "#172538", "card": "#bad", "accent": None}
+PRESETS = json.loads((WEB / "themes.json").read_text())
 
 
 def quote(symbol, name, previous, delta):
@@ -65,11 +73,15 @@ DATA = {
     ("news", "sources", "baidu,weibo"): NEWS,
     ("portfolio", "symbols", "sh600001,sz000001"): PORTFOLIO,
     ("portfolio", "symbols", "sh000001"): {"fetchedAt": STAMP, "items": []},
+    ("local_uptime", None, None): UPTIME,
 }
 
 
-def layout(page):
-    return {"version": 2, "activePage": page["id"], "pages": [page]}
+def layout(page, theme=None):
+    result = {"version": 2, "activePage": page["id"], "pages": [page]}
+    if theme is not None:
+        result["theme"] = theme
+    return result
 
 
 class FixtureHost(BaseHTTPRequestHandler):
@@ -89,13 +101,13 @@ class FixtureHost(BaseHTTPRequestHandler):
             return self.reply(b'<!doctype html><meta charset="utf-8"><title>CS80 fixture</title>',
                               "text/html; charset=utf-8")
         if url.path == "/api/layout":
-            value = layout(self.server.page)
+            value = layout(self.server.page, self.server.theme)
         elif url.path == "/api/screensaver":
             value = {"saver": {"playing": False}}
         elif url.path.startswith("/api/data/"):
             query = parse_qs(url.query)
             for (kind, key, expected), fixture in DATA.items():
-                if url.path == f"/api/data/{kind}" and query == {key: [expected]}:
+                if url.path == f"/api/data/{kind}" and query == ({key: [expected]} if key else {}):
                     self.server.requested.set()
                     if not self.server.release.wait(10):
                         return self.send_error(504, "fixture response held too long")
@@ -147,7 +159,7 @@ def capture_skia(binary, font, out, server, base, page, needs_data, banner=False
     server.release.clear()
     with tempfile.TemporaryDirectory() as tmp:
         layout_file = Path(tmp) / "layout.json"
-        layout_file.write_text(json.dumps(layout(page)), encoding="utf-8")
+        layout_file.write_text(json.dumps(layout(page, server.theme)), encoding="utf-8")
         capture = Path(tmp) / "capture.png"
         command = [binary, "--host", base, "--layout", layout_file, "--once", "--wait-data",
                    "--at", AT, "--font-file", font, "--notify-sound", "off", "--out", capture]
@@ -232,6 +244,10 @@ REGIONS = {
     },
     "notification": {"underlying-note": Region((0, 320, 480, 640), 5, 8),
                      "underlying-background": Region((0, 640, 800, 1280), 0, 0)},
+    "themed": {"uptime": Region((0, 0, 320, 160), 8, 9),
+               "outside-card": Region((320, 0, 800, 1280), 0, 0)},
+    "partial-theme": {"uptime": Region((0, 0, 320, 160), 8, 9),
+                      "outside-card": Region((320, 0, 800, 1280), 0, 0)},
 }
 
 # Require visible foreground in small, content-specific boxes in both images.
@@ -246,6 +262,8 @@ INK = {
               "row": ((48, 550, 752, 644), 3500)},
     "empty": {"message": ((36, 99, 175, 144), 320)},
     "notification": {"note": ((23, 365, 463, 450), 2800)},
+    "themed": {"uptime": ((10, 51, 140, 145), 800)},
+    "partial-theme": {"uptime": ((10, 51, 140, 145), 800)},
 }
 
 
@@ -312,8 +330,14 @@ def screenshots(binary, font, directory):
         browser = playwright.chromium.launch()
         report["chromium"] = browser.version
         try:
-            for page, targets in ((GRID, ["clock", "news"]), (STOCK, ["stock"]),
-                                  (EMPTY, ["empty"]), (NOTIFICATION, [])):
+            partial_page = {**UPTIME_PAGE, "id": "partial-theme"}
+            for page, targets, theme in (
+                (GRID, ["clock", "news"], None), (STOCK, ["stock"], None),
+                (EMPTY, ["empty"], None), (NOTIFICATION, [], None),
+                (UPTIME_PAGE, ["uptime"], PRESETS["forest"]),
+                (partial_page, ["uptime"], PARTIAL_THEME),
+            ):
+                server.theme = theme
                 case = page["id"]
                 print(f"Capturing {case}", flush=True)
                 skia_file = directory / f"{case}-skia.png"
@@ -322,6 +346,15 @@ def screenshots(binary, font, directory):
                 capture_canvas(browser, canvas_file, server, base, page, targets)
                 skia, canvas = rgb(skia_file), rgb(canvas_file)
                 compare(case, canvas, skia, directory, report, failures)
+                if case in ("themed", "partial-theme"):
+                    colors = theme if case == "themed" else {**PRESETS["default"], "bg": theme["bg"]}
+                    for name, image in (("Canvas", canvas), ("Skia", skia)):
+                        for key, point in (("bg", (500, 500)), ("card", (315, 80))):
+                            if image.getpixel(point) != tuple(bytes.fromhex(colors[key][1:])):
+                                failures.append(f"{case} {name}: incorrect {key} pixel")
+                        digits = image.crop((10, 51, 140, 145))
+                        if tuple(bytes.fromhex(colors["accent"][1:])) not in digits.get_flattened_data():
+                            failures.append(f"{case} {name}: missing accent in uptime digits")
                 if page is NOTIFICATION:
                     held_file = directory / "notification-skia-held.png"
                     capture_skia(binary, font, held_file, server, base, page, False, banner=True)
@@ -329,6 +362,7 @@ def screenshots(binary, font, directory):
         finally:
             browser.close()
         failures.extend(f"unexpected fixture request {path}" for path in server.unexpected)
+    report["editor"] = exercise_editor(binary, directory)
     report["failures"] = failures
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     print(f"Screenshot report: {directory / 'report.json'}", flush=True)
