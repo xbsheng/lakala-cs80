@@ -81,13 +81,27 @@ class LayoutTest(unittest.TestCase):
                         Path(host.LAYOUT).write_text(json.dumps(original), encoding="utf-8")
                         with urllib.request.urlopen(url, timeout=5) as response:
                             saved = json.load(response)
+                        revision = saved.pop("layoutRevision")
                         self.assertEqual(saved, host.migrate_layout(original))
-                        saved["pages"][0]["name"] = "已编辑"
-                        req = urllib.request.Request(url, json.dumps(saved).encode(), method="PUT")
-                        with urllib.request.urlopen(req, timeout=5) as response:
-                            self.assertEqual(json.load(response), {"ok": True})
+                        active = saved["pages"][-1]["id"]
+                        activate = urllib.request.Request(
+                            url.removesuffix("/layout") + "/pages/active",
+                            json.dumps({"id": active}).encode(), method="POST")
+                        with urllib.request.urlopen(activate, timeout=5) as response:
+                            self.assertEqual(json.load(response)["activePage"], active)
                         with urllib.request.urlopen(url, timeout=5) as response:
-                            self.assertEqual(json.load(response), saved)
+                            self.assertEqual(json.load(response)["layoutRevision"], revision)
+                        saved["activePage"] = active
+                        saved["pages"][0]["name"] = "已编辑"
+                        req = urllib.request.Request(
+                            url, json.dumps(dict(saved, layoutRevision="client-supplied")).encode(), method="PUT")
+                        with urllib.request.urlopen(req, timeout=5) as response:
+                            result = json.load(response)
+                        self.assertTrue(result["ok"])
+                        self.assertNotEqual(result["layoutRevision"], revision)
+                        self.assertNotEqual(result["layoutRevision"], "client-supplied")
+                        with urllib.request.urlopen(url, timeout=5) as response:
+                            self.assertEqual(json.load(response), dict(saved, layoutRevision=result["layoutRevision"]))
             finally:
                 server.shutdown()
                 worker.join()

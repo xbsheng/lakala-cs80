@@ -30,24 +30,34 @@ function roundRect(ctx, x, y, w, h, r) {
 }
 
 /** 逐字加字距（canvas 没有 letter-spacing，但 glance 的观感靠它） */
-function tracked(ctx, text, x, y, spacing, align = 'left') {
-  const chars = [...String(text)];
-  let total = 0;
-  for (const ch of chars) total += ctx.measureText(ch).width + spacing;
-  total -= spacing;
+function tracked(ctx, text, x, y, spacing, align = 'left', maxW = Infinity) {
+  const glyphs = [...String(text)].map((ch) => [ch, ctx.measureText(ch).width]);
+  if (!glyphs.length) return;
+  let total = glyphs.reduce((sum, [, width]) => sum + width + spacing, -spacing);
+  if (total > maxW) {
+    const dots = ctx.measureText('…').width;
+    if (dots > maxW) return;
+    total += dots + spacing;
+    while (glyphs.length && total > maxW) total -= glyphs.pop()[1] + spacing;
+    glyphs.push(['…', dots]);
+  }
   let cx = align === 'right' ? x - total : align === 'center' ? x - total / 2 : x;
-  for (const ch of chars) {
+  for (const [ch, width] of glyphs) {
     ctx.fillText(ch, cx, y);
-    cx += ctx.measureText(ch).width + spacing;
+    cx += width + spacing;
   }
 }
 
 function ellipsis(ctx, text, maxW) {
   text = String(text ?? '');
   if (ctx.measureText(text).width <= maxW) return text;
-  let s = text;
-  while (s.length > 1 && ctx.measureText(s + '…').width > maxW) s = s.slice(0, -1);
-  return s + '…';
+  if (ctx.measureText('…').width > maxW) return '';
+  let prefix = '';
+  for (const ch of text) {
+    if (ctx.measureText(prefix + ch + '…').width > maxW) break;
+    prefix += ch;
+  }
+  return prefix + '…';
 }
 
 function fitFont(ctx, text, maxW, size, weight = 400, mono = false) {
@@ -74,16 +84,19 @@ function card(ctx, r, t, { title = '', meta = '', metaColor = '', pad = 16 } = {
   if (!title) return inner;
 
   const size = Math.max(11, Math.min(17, box.h * 0.062));
+  ctx.font = font(size * 0.92, 500, true);
+  const fittedMeta = ellipsis(ctx, meta, inner.w * 0.55);
+  const metaW = fittedMeta ? ctx.measureText(fittedMeta).width + size * 0.6 : 0;
   ctx.textBaseline = 'top';
   ctx.font = font(size, 600);
   ctx.fillStyle = t.fg4;
   ctx.textAlign = 'left';
-  tracked(ctx, title, inner.x, box.y + pad * 0.72, size * 0.1);
+  tracked(ctx, title, inner.x, box.y + pad * 0.72, size * 0.1, 'left', inner.w - metaW);
   if (meta) {
     ctx.font = font(size * 0.92, 500, true);
     ctx.fillStyle = metaColor || t.fg4;
     ctx.textAlign = 'right';
-    ctx.fillText(ellipsis(ctx, meta, inner.w * 0.55), inner.x + inner.w, box.y + pad * 0.72);
+    ctx.fillText(fittedMeta, inner.x + inner.w, box.y + pad * 0.72);
   }
   const headH = size + pad * 0.9;
   const out = { x: inner.x, y: inner.y + headH, w: inner.w, h: inner.h - headH };
@@ -1687,27 +1700,32 @@ export const WIDGETS = {
       };
       while (stripW() > inner.w && tabFont > 11) tabFont *= 0.94;
       const tabH = tabFont * 1.9;
-      const active = Math.floor(Date.now() / (Math.max(5, Number(cfg.rotate) || 60) * 1000)) % ids.length;
+      const active = Math.floor(Date.now() / 1000 / newsRotateSeconds(cfg.rotate)) % ids.length;
+      const stamp = freshStampAgo(d);
       ctx.textBaseline = 'middle';
+      ctx.font = font(tabFont * 0.78, 500);
+      const stampText = stamp ? ellipsis(ctx, stamp.text, inner.w * 0.42) : '';
+      const tabW = inner.w - (stampText ? ctx.measureText(stampText).width + tabFont * 0.6 : 0);
       ctx.font = font(tabFont, 500);
       const gap = tabFont * 0.3;
-      const tabs = ids.map((id) => ({ id, w: ctx.measureText(newsLabel(cfg, id)).width + tabFont * 1.2 }));
+      const tabs = ids.map((id) => ({
+        id, w: Math.min(tabW, ctx.measureText(newsLabel(cfg, id)).width + tabFont * 1.2),
+      }));
       const total = tabs.reduce((sum, t) => sum + t.w + gap, 0) - gap;
       // Tab 太多放不下时，只画「以当前 Tab 为中心」能放下的那一段，保证高亮的那个永远可见
       let a = 0;
       let b = tabs.length - 1;
-      let used = total;
-      if (total > inner.w) {
+      if (total > tabW) {
         a = b = active;
-        used = tabs[active].w;
+        let used = tabs[active].w;
         let l = active - 1;
         let r = active + 1;
         for (;;) {
-          if (r < tabs.length && used + tabs[r].w + gap <= inner.w) {
+          if (r < tabs.length && used + tabs[r].w + gap <= tabW) {
             used += tabs[r].w + gap;
             b = r;
             r++;
-          } else if (l >= 0 && used + tabs[l].w + gap <= inner.w) {
+          } else if (l >= 0 && used + tabs[l].w + gap <= tabW) {
             used += tabs[l].w + gap;
             a = l;
             l--;
@@ -1726,30 +1744,27 @@ export const WIDGETS = {
           ctx.fillStyle = t.fg3;
         }
         ctx.textAlign = 'center';
-        ctx.fillText(newsLabel(cfg, id), tx + w / 2, inner.y + tabH / 2 + 0.5);
+        const label = ellipsis(ctx, newsLabel(cfg, id), w - tabFont * 1.2);
+        ctx.fillText(label, tx + w / 2, inner.y + tabH / 2);
         tx += w + gap;
       }
 
-      const items = (d && d[ids[active]]) || [];
+      const items = d?.[ids[active]];
       // 右上角小字：多少秒/分钟前更新（拉取失败时变成提示，数据仍然是旧的）
-      const stamp = freshStampAgo(d);
-      if (stamp) {
+      if (stampText) {
         ctx.font = font(tabFont * 0.78, 500);
-        if (tx + ctx.measureText(stamp.text).width + tabFont * 0.6 < inner.x + inner.w) {
-          ctx.textAlign = 'right';
-          ctx.textBaseline = 'middle';
-          ctx.fillStyle = stamp.color || t.fg4;
-          ctx.fillText(stamp.text, inner.x + inner.w, inner.y + tabH / 2);
-        }
+        ctx.textAlign = 'right';
+        ctx.fillStyle = stamp.color || t.fg4;
+        ctx.fillText(stampText, inner.x + inner.w, inner.y + tabH / 2);
       }
       const listY = inner.y + tabH + tabFont * 0.5;
       const listH = inner.y + inner.h - listY;
-      if (!items.length) {
+      if (!Array.isArray(items) || !items.length) {
         ctx.textBaseline = 'middle';
         ctx.fillStyle = t.fg4;
         ctx.font = font(Math.max(13, Math.min(inner.h * 0.08, 20)), 400);
         ctx.textAlign = 'left';
-        ctx.fillText(!d ? '加载中…' : '暂无数据', inner.x, listY + Math.min(listH, 24) / 2);
+        ctx.fillText(Array.isArray(items) ? '暂无数据' : '加载中…', inner.x, listY + Math.min(listH, 24) / 2);
         return;
       }
 
@@ -1759,9 +1774,9 @@ export const WIDGETS = {
       const rowH = Math.min(listH / rows, rowFont * 2.4);
       const rankW = rowFont * 1.6;
       ctx.font = font(rowFont * 0.88, 400, true);
-      const hotW = Math.max(
+      const hotW = Math.min(inner.w * 0.45, Math.max(
         ...items.slice(0, rows).map((it) => (it.hot == null ? 0 : ctx.measureText(String(it.hot)).width))
-      );
+      ));
       const titleW = inner.w - rankW - hotW - rowFont * (hotW ? 1.4 : 0);
 
       items.slice(0, rows).forEach((it, i) => {
@@ -1774,13 +1789,13 @@ export const WIDGETS = {
 
         ctx.font = font(rowFont, 400);
         ctx.fillStyle = t.fg2;
-        ctx.fillText(ellipsis(ctx, it.title, Math.max(20, titleW)), inner.x + rankW, cy);
+        ctx.fillText(ellipsis(ctx, it.title, titleW), inner.x + rankW, cy);
 
         if (it.hot != null && hotW) {
           ctx.font = font(rowFont * 0.88, 400, true);
           ctx.fillStyle = t.fg4;
           ctx.textAlign = 'right';
-          ctx.fillText(String(it.hot), inner.x + inner.w, cy);
+          ctx.fillText(ellipsis(ctx, it.hot, hotW), inner.x + inner.w, cy);
         }
       });
     },
@@ -2014,15 +2029,22 @@ export const NEWS_TABS = [
 ];
 export const NEWS_LABEL = Object.fromEntries(NEWS_TABS);
 
+export function newsRotateSeconds(value) {
+  if (typeof value === 'string' && /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(value.trim())) {
+    value = Number(value);
+  }
+  return Number.isFinite(value) && value !== 0 ? Math.max(5, value) : 60;
+}
+
 /** 勾选的数据源（按配置里的顺序；默认全开；未知 id 丢掉） */
 export function newsSources(cfg) {
   const picked = cfg && Array.isArray(cfg.sources) ? cfg.sources : NEWS_TABS.map(([id]) => id);
-  return picked.filter((id) => NEWS_LABEL[id]);
+  return picked.filter((id) => typeof id === 'string' && Object.hasOwn(NEWS_LABEL, id));
 }
 
 /** Tab 显示名：用户改过就用改的（cfg.labels），否则用默认名 */
 export function newsLabel(cfg, id) {
   const custom = cfg && cfg.labels && cfg.labels[id];
-  return (custom && String(custom).trim()) || NEWS_LABEL[id];
+  return (typeof custom === 'string' && custom.trim()) || NEWS_LABEL[id];
 }
 export { card, tracked, font, roundRect, fitFont, ellipsis, weatherIcon, weatherKind };

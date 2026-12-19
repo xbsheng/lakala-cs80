@@ -63,6 +63,11 @@ pub fn needs(w: &Widget) -> Vec<Need> {
 
 pub fn draw(w: &Widget, c: &mut Canvas2D, data: &Value, t: &Theme, assets: &mut Assets) {
     let r = widget_rect(w);
+    if r.is_empty() {
+        return;
+    }
+    c.save();
+    c.canvas().clip_rect(r, None, Some(false));
     match w.kind.as_str() {
         "clock" => clock::draw(c, r, &w.config, data, t),
         "clock_dial" => clock_dial::draw(c, r, &w.config, data, t),
@@ -83,4 +88,5 @@ pub fn draw(w: &Widget, c: &mut Canvas2D, data: &Value, t: &Theme, assets: &mut 
         "runcat_bar" => runcat_bar::draw(c, r, &w.config, data, t, assets),
         _ => placeholder::draw(c, &w.id, &w.kind, r, t),
     }
+    c.restore();
 }
