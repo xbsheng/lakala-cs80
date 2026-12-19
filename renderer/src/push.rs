@@ -311,7 +311,7 @@ mod tests {
             "session": session, "ready": true, "accepted": seq, "pending": seq,
             "completed": null, "need_full": false, "queued": true
         });
-        let steps: [(&str, Value); 14] = [
+        let steps: [(&str, Value); 15] = [
             ("claim", status("a", 0, None, None, true)),
             ("frame", enqueue("a", 1)),
             ("claim", status("a", 1, Some(1), None, true)),
@@ -323,6 +323,7 @@ mod tests {
             ("patch", enqueue("b", 3)),
             ("claim", status("b", 3, None, Some(2), true)),
             ("frame", enqueue("b", 4)),
+            ("claim", status("b", 4, None, Some(4), false)),
             ("claim", status("b", 4, None, Some(4), false)),
             ("patch", enqueue("b", 5)),
             ("claim", status("b", 5, None, Some(5), false)),
@@ -397,9 +398,10 @@ mod tests {
         let rejected = Instant::now();
         draw(&mut surface, 2, Color::WHITE);
         assert!(pusher.push(&mut surface)); // Needs the latest full frame, including all three tiles.
+        assert!(pusher.push(&mut surface)); // ACK of the full recovery frame.
+        let reject_ms = rejected.elapsed().as_millis();
         draw(&mut surface, 3, Color::BLACK);
         assert!(pusher.push(&mut surface)); // Partial updates resume once recovery is confirmed.
-        let reject_ms = rejected.elapsed().as_millis();
         assert!(pusher.push(&mut surface));
         let mut expected = vec![0x001f; WIDTH * HEIGHT];
         for row in expected.chunks_exact_mut(WIDTH).take(TILE_H) {

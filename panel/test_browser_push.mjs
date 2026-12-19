@@ -7,14 +7,16 @@ test('editing, user pause and screensaver never override Host ownership', async 
   const { state, W, H } = await import('./web/core.js');
   const { Pusher } = await import('./web/pusher.js');
   const pixels = new Uint8ClampedArray(W * H * 4);
+  const frames = [];
   t.mock.method(globalThis, 'fetch', async (path, options) => {
     requests.push(path);
     if (path === '/api/push/claim') {
       assert.equal(options.headers['X-CS80-Source'], 'browser');
       return Response.json(status);
     }
-    assert.equal(path, '/api/frame');
     assert.equal(options.headers['X-CS80-Lease'], status.lease);
+    assert.equal(options.headers['X-CS80-Session'], status.session);
+    frames.push({ path, headers: options.headers, body: options.body });
     return Response.json({ queued: true, accepted: ++seq });
   });
   const document = { createElement: () => ({ getContext: () => ({
@@ -69,4 +71,31 @@ test('editing, user pause and screensaver never override Host ownership', async 
   Object.assign(status, { lease: 'owner-c', need_full: true });
   await browser.tick(new Map());
   assert.equal(seq, 2);
+
+  Object.assign(status, { completed: 2, need_full: false });
+  pixels[0] = 255;
+  await browser.tick(new Map());
+  assert.equal(frames.at(-1).path, '/api/patch');
+  assert.equal(frames.at(-1).headers['X-CS80-Base'], '2');
+
+  // A patch accepted by Host can still fail on the device. Recovery must
+  // submit the latest canvas, including edits made after the failed patch.
+  Object.assign(status, { pending: 3 });
+  pixels[5] = 255;
+  await browser.tick(new Map());
+  assert.equal(seq, 3);
+  Object.assign(status, { pending: null, failed: 3, need_full: true });
+  await browser.tick(new Map());
+  assert.equal(seq, 4);
+  assert.equal(frames.at(-1).path, '/api/frame');
+  assert.deepEqual(Array.from(frames.at(-1).body.slice(0, 6)), [255, 0, 0, 0, 255, 0]);
+
+  Object.assign(status, { completed: 4, need_full: false });
+  await browser.tick(new Map());
+  assert.equal(seq, 4);
+  Object.assign(status, { session: 'reconnected', completed: null, need_full: true });
+  await browser.tick(new Map());
+  assert.equal(seq, 5);
+  assert.equal(frames.at(-1).path, '/api/frame');
+  assert.deepEqual(frames.at(-1).body, frames.at(-2).body);
 });

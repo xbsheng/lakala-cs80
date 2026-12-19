@@ -191,7 +191,7 @@ async function boot() {
         });
         if (!res.queued) throw new Error(res.reason);
         pusher.markFull();
-        toast(`屏上已刷纯色：${btn.textContent}（看完点「继续推送」恢复画面）`);
+        toast(`纯色帧已入队：${btn.textContent}（看完点「继续推送」恢复画面）`);
       } catch (e) {
         toast('纯色自检失败：' + e.message, 'warn');
       }
