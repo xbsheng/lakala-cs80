@@ -17,7 +17,6 @@ import datetime
 import hashlib
 import json
 import os
-import queue
 import re
 import shutil
 import struct
@@ -30,6 +29,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -43,12 +43,7 @@ CONF_DIR = os.path.join(os.path.expanduser("~"), ".cs80_panel")  # 跨平台：�
 AGENT_STATUS_DIR = os.path.join(CONF_DIR, "agent-status")  # Agent extension/hook 写出的精确状态
 SIDECAR_LOG = os.path.join(CONF_DIR, "sidecar.log")
 WEB_LOG = os.path.join(CONF_DIR, "web.log")
-# 连上设备时把亮度拉回这个值（0 = 不动）。固件默认 100、PWM 全停；但 +/- 键或
-# 上位机设过的低亮度会留在固件 RAM 里，断开主机后固件自己画的等待页仍在 1 kHz 软件
-# PWM 下微闪 —— 所以每次连上都重置一次。用户在本进程里手动设过亮度就不再覆盖。
-# 亮度策略：**默认不自动设**（以前连上就拉回 100，会把用户手动调的 50% 几十秒后又刷回去）。
-# 现在改成“记住用户选的值”：见 Device._bright_state()。
-#   CS80_BRIGHTNESS=100  → 强制锁定到 100（老行为，想要 PWM 完全不停时用）
+# CS80_BRIGHTNESS=100 强制锁定到 100。默认由白天偏好和夜间窗口决定。
 BRIGHTNESS_PIN = int(os.environ.get("CS80_BRIGHTNESS", "0") or 0)
 
 # kiosk 存活心跳：浏览器页面每 5 秒 POST 一次 /api/heartbeat。
@@ -404,42 +399,32 @@ def _in_window(now_min, start_min, end_min):
     return now_min >= start_min or now_min < end_min  # 跨零点
 
 
-def _night_tick(device):
-    """一次判断：夜间窗口内压到最低亮度，出窗口恢复白天偏好。返回当前是否夜间。"""
+def _night_window():
     night = _night_cfg()
     if night.get("enabled") is False:
-        active = False
-    else:
-        now = time.localtime()
-        active = _in_window(now.tm_hour * 60 + now.tm_min,
-                            _hm_minutes(night.get("from")),
-                            _hm_minutes(night.get("to")))
-    value = max(5, min(100, int(night.get("brightness") or 5)))
-    if active:
-        override = getattr(device, "night_override", None)
-        if override is None:
-            # 以设备回报的亮度为准：重连后固件会回到 100，也要能再压回去
-            cur = (device.status.get("state") or {}).get("brightness")
-            if cur != value:
-                device.bright_expect = value
-                device.control(1, value)
-                device.night_value = value
-                print("night: 亮度 -> %d（设备当前 %s，窗口 %s-%s）"
-                      % (value, cur, night.get("from"), night.get("to")))
-            device.control(4)   # 顺带刷新一次状态，下一轮才好比对
-        device.night_active = True
-        # Device._spawn 会整体替换 status，所以每轮都写一遍，别只在切换时写
-        device.status["night"] = {"active": True, "value": value, "override": override}
-    else:
-        pref = getattr(device, "bright_pref", None)
-        if device.night_active and pref and hasattr(device, "_set_bright"):
-            device._set_bright(pref)   # 记住的是白天偏好，不会被夜间值覆盖
-            print("night: 退出夜间窗口，亮度恢复 %d" % pref)
-        device.night_active = False
-        device.night_override = None
-        device.night_value = None
-        device.status["night"] = {"active": False}
-    return active
+        return None, None
+    now = time.localtime()
+    minute = now.tm_hour * 60 + now.tm_min
+    start, end = _hm_minutes(night.get("from")), _hm_minutes(night.get("to"))
+    if not _in_window(minute, start, end):
+        return None, None
+    date = datetime.date(now.tm_year, now.tm_mon, now.tm_mday)
+    if start > end and minute < end:
+        date -= datetime.timedelta(days=1)
+    try:
+        value = int(night.get("brightness"))
+    except (TypeError, ValueError, OverflowError):
+        value = NIGHT_DEFAULT["brightness"]
+    value = max(5, min(100, value))
+    return date, value
+
+
+def _night_tick(device):
+    """按本地时间更新亮度策略，返回是否在夜间窗口内。"""
+    with device._q_lock:
+        device._sync_night_locked()
+        device._apply_brightness_locked()
+        return device._night_date is not None
 
 
 def _night_watch(device):
@@ -673,6 +658,14 @@ class PendingFrame:
     started: bool = False
 
 
+@dataclass(eq=False)
+class DeviceCommand:
+    payload: bytes
+    reply: str
+    seq: int = None
+    result: dict = None
+
+
 class Device:
     """独占 USB 的 sidecar 进程 + 自愈：进程死了/链路死了都自动重启并重新枚举设备。"""
 
@@ -688,22 +681,21 @@ class Device:
         self.status = {"device": "none" if no_device else "connecting"}
         self.last = None
         self.last_event = 0.0
-        self.user_brightness = None  # 本进程里用户手动设过亮度
-        self.night_active = False    # 夜间调光是否生效
-        self.night_value = None      # 当前生效的夜间亮度
+        self._night_date = None      # 当前夜间窗口的起始日期
+        self.night_value = None      # 夜间窗口的默认亮度
         self.night_override = None   # 夜间窗口内用户手动改的亮度
-        self.bright_pref = None if no_device else load_config().get("brightness")  # 用户偏好（持久化到 ~/.cs80_panel/config.json）
-        self.bright_expect = None    # 我们刚发出去、还没确认的值
-        self.need_restore = False    # 刚(重)连上：第一条 state 用来“恢复偏好”，不拿来学习
+        pref = None if no_device else load_config().get("brightness")
+        self.bright_pref = pref if type(pref) is int and 5 <= pref <= 100 else None
+        self._bright_target = None   # 等待设备应用的策略或用户设置
         self.spawned_at = 0.0  # 本次 sidecar 启动时间，用来判断「刚起来就死」
         self.quick_deaths = 0  # 连续「刚起来就死」的次数 → 退避，别一秒一轮地重枚举 USB
         self.com = ""  # Windows：QDC1 数据串口（自动从注册表识别）
         self.audio_lock = threading.Lock()  # 上传/播放串行，避免两个请求交错
         self._audio_hash = {}  # (路径, 大小, mtime) → XXH32，重复播放不重算
-        # Control/audio keep their FIFO. Only one screen update can await a sidecar
-        # result, so ACKs cannot be confused with a later full frame or patch.
-        self.q = queue.Queue(maxsize=4)
-        self._q_lock = threading.Lock()
+        # Only the command selected by the writer can receive the next ACK.
+        self._queue = deque()
+        self._inflight = None
+        self._q_lock = threading.Condition()
         self._q_bytes = 0
         self.Q_MAX_BYTES = 6 << 20
         self._frame_seq = 0
@@ -799,59 +791,95 @@ class Device:
                 reason = "source"
             elif saver_token is None and session != self._frame_session():
                 reason = "session"
-            elif self._pending_frame:
+            elif self._pending_frame and (kind == "patch" or self._pending_frame.started):
                 reason = "busy"
             elif kind == "patch" and (self._need_full or base != str(self._completed_frame)):
                 reason = "need-full"
-            elif not self._enqueue_locked(payload, self._frame_seq + 1):
-                reason = "queue" if self.status.get("device") == "up" else "device-down"
             else:
-                self._frame_seq += 1
-                self._pending_frame = PendingFrame(self._frame_seq, kind, self._source_epoch)
+                command = DeviceCommand(payload, kind, self._frame_seq + 1)
+                replaced = self._queued_frame_locked()
+                reason = self._enqueue_locked(command, replaced)
+                if reason is None:
+                    if replaced is not None:
+                        # The replaced sequence never reached the sidecar.
+                        self._failed_frame = replaced.seq
+                        self._need_full = True
+                    self._frame_seq = command.seq
+                    self._pending_frame = PendingFrame(command.seq, kind, self._source_epoch)
             return dict(self._frame_status_locked(), ok=reason is None, queued=reason is None,
                         reason=reason)
+
+    def _queued_frame_locked(self):
+        return next((command for command in self._queue if command.seq is not None), None)
 
     def _fail_frame_locked(self):
         if self._pending_frame:
             self._failed_frame = self._pending_frame.seq
+            queued = self._queued_frame_locked()
+            if queued is not None:
+                self._queue.remove(queued)
+                self._q_bytes -= len(queued.payload)
         self._pending_frame = None
         self._need_full = True
 
-    def _frame_result(self, proc, event):
-        with self._q_lock:
-            if self.proc is not proc or not self._pending_frame:
-                return
+    def _command_result_locked(self, event):
+        command = self._inflight
+        if command is None or event.get("event") != command.reply:
+            return
+        if command.seq is not None:
             pending = self._pending_frame
-            if not pending.started or event.get("event") != pending.kind:
-                return
-            if event.get("ok") != 1:
+            if event.get("ok") == 1:
+                self._completed_frame = pending.seq
+                self._need_full = pending.kind == "saver" or pending.epoch != self._source_epoch
+                self._pending_frame = None
+            else:
                 self._fail_frame_locked()
-                return
-            self._completed_frame = pending.seq
-            self._need_full = pending.kind == "saver" or pending.epoch != self._source_epoch
-            self._pending_frame = None
+        self._inflight = None
+        if command.reply in ("brightness", "power", "state"):
+            self.status = dict(self.status, **{
+                command.reply: {k: v for k, v in event.items() if k != "event"}
+            })
+        if command.reply == "brightness" and event.get("ok") == 1:
+            if self._bright_target == command.payload[2] and not self._brightness_queued_locked():
+                self._bright_target = None
+        if command.reply == "state" and event.get("ok", True):
+            self._bright_state_locked(event.get("brightness"))
+        command.result = dict({"ok": command.reply in ("state", "hello")}, **event)
+        self._q_lock.notify_all()
+
+    def _fail_delivery_locked(self):
+        self._fail_frame_locked()
+        if self._inflight is not None:
+            self._inflight.result = {"ok": False, "err": "device-down"}
+            self._inflight = None
+        for command in self._queue:
+            command.result = {"ok": False, "err": "device-down"}
+        self._queue.clear()
+        self._q_bytes = 0
+        self._q_lock.notify_all()
 
     def _device_down(self, proc, **fields):
         with self._q_lock:
             if self.proc is proc:
                 self.status = dict(self.status, device="down", **fields)
-                self._fail_frame_locked()
+                self._fail_delivery_locked()
 
-    def _write_next(self, item):
-        sess, payload, seq = item
+    def _write_next(self, wait=False):
         with self._q_lock:
+            if wait:
+                self._q_lock.wait_for(lambda: self._queue and self._inflight is None)
+            if not self._queue or self._inflight is not None:
+                return
+            self._expire_source_locked(time.monotonic())
+            if not self._queue:
+                return
+            command = self._queue.popleft()
+            payload = command.payload
             self._q_bytes -= len(payload)
             proc = self.proc
-            if sess != self.session:
-                return
-            if seq is not None:
-                self._expire_source_locked(time.monotonic())
-                pending = self._pending_frame
-                if not pending or seq != pending.seq:
-                    return
-                # Once selected, drain this command and its ACK before handing
-                # the writer to the next source. A queued command can be dropped.
-                pending.started = True
+            self._inflight = command
+            if command.seq is not None:
+                self._pending_frame.started = True
         if not proc or proc.poll() is not None or not proc.stdin:
             self._device_down(proc)
             return
@@ -873,7 +901,7 @@ class Device:
 
     def _writer(self):
         while True:
-            self._write_next(self.q.get())
+            self._write_next(wait=True)
 
     def _spawn(self):
         # 同时只能有一个 sidecar 持有 USB：先确认旧的已经退出，否则 Windows 上两个句柄
@@ -882,7 +910,7 @@ class Device:
             old, self.proc = self.proc, None
             self.session += 1
             self.status = dict(self.status, device="connecting")
-            self._fail_frame_locked()
+            self._fail_delivery_locked()
             self._completed_frame = None
         if old is not None and old.poll() is None:
             try:
@@ -944,11 +972,11 @@ class Device:
             return False
         finally:
             err.close()
-        # night 是夜间调光线程维护的字段，别被设备状态重置抹掉
-        self.status = {k: v for k, v in self.status.items() if k == "night"}
-        self.status["device"] = "connecting"
-        self.last_event = time.time()
         with self._q_lock:
+            # 保留夜间调光状态，清除旧设备会话的回读。
+            self.status = {k: v for k, v in self.status.items() if k == "night"}
+            self.status["device"] = "connecting"
+            self.last_event = time.time()
             self.proc = proc
         threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
         return True
@@ -959,8 +987,19 @@ class Device:
                 ev = json.loads(line)
             except Exception:
                 continue
-            if self.proc is not proc:
+            if not self._sidecar_event(proc, ev):
                 break
+        proc.wait()
+        with self._q_lock:
+            if self.proc is proc:
+                self.proc = None
+                self.status = dict(self.status, device="down")
+                self._fail_delivery_locked()
+
+    def _sidecar_event(self, proc, ev):
+        with self._q_lock:
+            if self.proc is not proc:
+                return False
             name = ev.get("event")
             self.last_event = time.time()
             # 音频事件很多（上传时每块一条），不要把“最近事件”挤成 audio；
@@ -968,17 +1007,10 @@ class Device:
             if name not in ("audio", "audio-data", "pcm"):
                 self.last = ev
             if name == "ready":
-                with self._q_lock:
-                    if self.proc is not proc:
-                        break
-                    self.status = dict(self.status, device="up", ready=ev)
-                if BRIGHTNESS_PIN:
-                    self.bright_expect = BRIGHTNESS_PIN
-                    self.control(1, BRIGHTNESS_PIN)   # 强制模式（CS80_BRIGHTNESS=xxx）
-                else:
-                    # 不盲设，先读一次状态：拿它决定“要不要把用户偏好恢复回去”
-                    self.need_restore = True
-                    self.control(4)
+                self.status = dict(self.status, device="up", ready=ev)
+                self._sync_night_locked()
+                self._bright_target = self._preferred_brightness_locked() or self._bright_target
+                self._queue_control_locked(4)
             elif name == "features":
                 self.status = dict(self.status, features=ev)
             elif name == "lost":
@@ -986,7 +1018,6 @@ class Device:
             elif name == "exit":
                 self._device_down(proc)
             elif name in ("frame", "patch", "saver"):
-                self._frame_result(proc, ev)
                 extra = {"fw": ev["status"]} if "status" in ev else {}
                 self.status = dict(
                     self.status, last=name, wait_ms=ev.get("ms"), wire=ev.get("wire"), ok=ev.get("ok"),
@@ -1002,66 +1033,77 @@ class Device:
                     self.fail_streak += 1
                     if self.fail_streak >= 3:
                         self.status = dict(self.status, needs_replug=True)
-            elif name in ("brightness", "power", "state"):
-                self.status = dict(self.status, **{name: {k: v for k, v in ev.items() if k != "event"}})
-                if name == "state":
-                    self._bright_state(ev.get("brightness"))
             elif name in ("audio", "audio-data", "pcm"):
                 # 音频事件带自增 n，上传流程用它做同步；status 里保留最后一条供 UI 显示
                 self.status = dict(self.status, audio=ev, audio_n=ev.get("n"))
-        proc.wait()
-        with self._q_lock:
-            if self.proc is proc:
-                self.proc = None
-                self.status = dict(self.status, device="down")
-                self._fail_frame_locked()
+            self._command_result_locked(ev)
+            return True
 
-    # ---- 亮度：记住用户选的值，不自己改 ----
-    def _set_bright(self, value):
-        """主动设亮度（用户操作 / 连上后恢复偏好）。记下期望值供回读确认，并持久化。"""
-        cfg = load_config()
+    # ---- 亮度 ----
+    def _remember_day_brightness_locked(self, value):
+        if self.bright_pref == value:
+            return
         self.bright_pref = value
-        self.bright_expect = value
+        cfg = load_config()
         if cfg.get("brightness") != value:
             cfg["brightness"] = value
             save_config(cfg)
-        self.control(1, value)
 
-    def _bright_state(self, cur):
-        """收到 HELLO flags=10（亮度/背光/edges）时决定要不要动亮度。
+    def _preferred_brightness_locked(self):
+        if self._night_date is not None:
+            return BRIGHTNESS_PIN or self.night_override or self.night_value
+        return BRIGHTNESS_PIN or self.bright_pref
 
-        * 强制模式（`CS80_BRIGHTNESS=N`）：一直拉回 N
-        * 刚（重）连上：固件会回到默认 100 → 把用户偏好恢复回去
-        * 稳定运行中：设备上的 +/- 键改了亮度 → 以设备为准，学下来并持久化，**不跟用户抢**
-        这样“手动调到 50%”不会再几十秒后被刷回 100%，而断电重连后也能回到 50%。
-        """
-        if not isinstance(cur, int):
+    def _sync_night_locked(self):
+        date, value = _night_window()
+        changed_window = date != self._night_date
+        changed_default = value != self.night_value and self.night_override is None
+        if changed_window:
+            self.night_override = None
+        self._night_date, self.night_value = date, value
+        if changed_window or changed_default:
+            # Without a saved daytime value, return to the device's default.
+            self._bright_target = self._preferred_brightness_locked() or 100
+        self._publish_night_locked()
+
+    def _publish_night_locked(self):
+        night = (
+            {"active": True, "value": self.night_value, "override": self.night_override}
+            if self._night_date is not None else {"active": False}
+        )
+        self.status = dict(self.status, night=night)
+
+    def _brightness_queued_locked(self):
+        return any(command.reply == "brightness" for command in self._queue)
+
+    def _apply_brightness_locked(self, observed=None):
+        target = self._bright_target
+        if target is None or self._brightness_queued_locked():
             return
+        if self._inflight is not None and self._inflight.reply == "brightness":
+            return
+        if observed == target:
+            self._bright_target = None
+        else:
+            self._queue_control_locked(1, target)
+
+    def _bright_state_locked(self, cur):
+        if type(cur) is not int or not 5 <= cur <= 100:
+            return
+        self._sync_night_locked()
         if BRIGHTNESS_PIN:
-            if cur != BRIGHTNESS_PIN:
-                self.bright_expect = BRIGHTNESS_PIN
-                self.control(1, BRIGHTNESS_PIN)
+            self._bright_target = BRIGHTNESS_PIN
+        if self._bright_target is not None or self._brightness_queued_locked():
+            # A state command ahead of a brightness write can still report the
+            # previous value. Learn changes only after the write is confirmed.
+            self._apply_brightness_locked(cur)
             return
-        if self.night_active and self.night_override is None:
-            # 夜间调光自己压下去的亮度不是用户偏好：不学、不写 config，
-            # 重连被固件重置成 100 再拉回夜间值。
-            self.need_restore = False
-            self.bright_expect = None
-            if cur != self.night_value:
-                self.control(1, self.night_value or 5)
-            return
-        if self.need_restore:
-            self.need_restore = False
-            if self.bright_pref is not None and cur != self.bright_pref:
-                self._set_bright(self.bright_pref)
-            return
-        if self.bright_expect is not None:
-            self.bright_expect = None
-            if cur != self.bright_pref:
-                self._set_bright(cur)   # 设的瞬间又被按键改了 → 听用户的
-            return
-        if self.bright_pref is None or cur != self.bright_pref:
-            self._set_bright(cur)       # 首次运行 / 设备上按了 +/-：学下来
+        if self._night_date is not None:
+            if cur != self._preferred_brightness_locked():
+                self.night_override = cur
+                self._publish_night_locked()
+        else:
+            self._remember_day_brightness_locked(cur)
 
     def _supervise(self):
         backoff = 1.0
@@ -1089,7 +1131,7 @@ class Device:
                     if self.status.get("device") == "up":
                         backoff = 1.0
                     else:
-                        self.status = dict(self.status, device="down", reason="open-failed")
+                        self._device_down(self.proc, reason="open-failed")
                         if os.name == "nt" and not os.environ.get("CS80_COM"):
                             self.com = ""   # 下次重新探测（别在错的 COM 上死循环）
                         if self.proc is not None:
@@ -1120,56 +1162,68 @@ class Device:
             proc.kill()
         return True
 
-    def send(self, payload):
-        with self._q_lock:
-            return self._enqueue_locked(payload)
-
-    def _enqueue_locked(self, payload, seq=None):
-        if self.status.get("device") != "up" or self._q_bytes + len(payload) > self.Q_MAX_BYTES:
-            return False
-        try:
-            self.q.put_nowait((self.session, payload, seq))
-        except queue.Full:
-            return False
-        self._q_bytes += len(payload)
-        return True
-
-    def control(self, cmd, arg=0):
-        return self.send(b"\x03" + bytes([cmd, arg]))
-
-    # ---- 音频（喇叭）----
-    def _wait_audio(self, n0, sub=None, timeout=10.0):
-        """等 sidecar 的音频事件（带自增 n），避免和上一次命令的回包搞混。"""
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            ev = self.status.get("audio") or {}
-            if ev.get("n", 0) > n0 and (sub is None or ev.get("sub") == sub):
-                return ev
-            time.sleep(0.005)
+    def _enqueue_locked(self, command, replaced=None):
+        if self.status.get("device") != "up":
+            return "device-down"
+        size = self._q_bytes + len(command.payload)
+        if replaced is not None:
+            size -= len(replaced.payload)
+        if size > self.Q_MAX_BYTES or (replaced is None and len(self._queue) >= 4):
+            return "queue"
+        if replaced is not None:
+            self._queue.remove(replaced)
+        self._queue.append(command)
+        self._q_bytes = size
+        self._q_lock.notify_all()
         return None
 
+    def _wait_command(self, command, error, timeout):
+        if error is not None:
+            return {"ok": False, "err": error}
+        with self._q_lock:
+            self._q_lock.wait_for(lambda: command.result is not None, timeout)
+            return command.result or {"ok": False, "err": "timeout"}
+
+    def _queue_control_locked(self, cmd, arg=0):
+        reply = {1: "brightness", 2: "power", 3: "power", 4: "state", 5: "hello"}[cmd]
+        command = DeviceCommand(b"\x03" + bytes([cmd, arg]), reply)
+        return command, self._enqueue_locked(command)
+
+    def control(self, cmd, arg=0):
+        with self._q_lock:
+            _, error = self._queue_control_locked(cmd, arg)
+        return error is None
+
+    def request_control(self, cmd, arg=0, timeout=15):
+        with self._q_lock:
+            if cmd == 1:
+                self._sync_night_locked()
+            command, error = self._queue_control_locked(cmd, arg)
+            if cmd == 1 and error is None:
+                self._bright_target = BRIGHTNESS_PIN or arg
+                if self._night_date is not None:
+                    self.night_override = arg
+                    self._publish_night_locked()
+                else:
+                    self._remember_day_brightness_locked(arg)
+        return self._wait_command(command, error, timeout)
+
+    # ---- 音频（喇叭）----
     def audio(self, sub, offset=0, raw=0, payload=b"", timeout=15.0):
         """发一条 QDC1 type 7（音频控制），返回设备 ACK 解析后的事件。"""
-        n0 = int(self.status.get("audio_n") or 0)
         msg = b"\x05" + bytes([sub, 0, 0, 0]) + struct.pack("<III", len(payload), offset, raw) + payload
-        if not self.send(msg):
-            return {"ok": False, "err": "device-down"}
-        ev = self._wait_audio(n0, sub, timeout)
-        return ev or {"ok": False, "err": "timeout"}
+        command = DeviceCommand(msg, "audio")
+        with self._q_lock:
+            error = self._enqueue_locked(command)
+        return self._wait_command(command, error, timeout)
 
     def audio_block(self, offset, chunk):
         """发一块 MP3（type 8），等这一块的 ACK（detail = 累计字节）。"""
-        n0 = int(self.status.get("audio_n") or 0)
         msg = b"\x06" + struct.pack("<II", offset, len(chunk)) + chunk
-        if not self.send(msg):
-            return {"ok": False, "err": "device-down"}
-        deadline = time.time() + 5
-        while time.time() < deadline:
-            ev = self.status.get("audio") or {}
-            if ev.get("n", 0) > n0 and ev.get("event") == "audio-data" and ev.get("offset") == offset:
-                return ev
-            time.sleep(0.005)
-        return {"ok": False, "err": "timeout"}
+        command = DeviceCommand(msg, "audio-data")
+        with self._q_lock:
+            error = self._enqueue_locked(command)
+        return self._wait_command(command, error, 5)
 
     def _upload_locked(self, data, h):
         """调用方已持有 audio_lock：开始上传 → 分块 → 结束并核对文件哈希。"""
@@ -3651,21 +3705,11 @@ class Handler(BaseHTTPRequestHandler):
             arg = int(body.get("value") or 0)
             if cmd == 1 and (arg < 5 or arg > 100 or arg % 5):
                 return self._send(400, {"error": "brightness 需要 5..100 且为 5 的倍数"})
-            if cmd == 1:
-                self.device.user_brightness = arg
-                if getattr(self.device, "night_active", False):
-                    # 夜间调光生效时用户手动改：这一夜听他的，别把 5 写成白天偏好
-                    self.device.night_override = arg
-                    self.device.bright_expect = arg
-                    self.device.control(cmd, arg)
-                elif self.device.status.get("device") != "none":
-                    self.device._set_bright(arg)   # 记住偏好 + 下发（不再几十秒后又刷回 100）
-                else:
-                    self.device.control(cmd, arg)
-            else:
-                self.device.control(cmd, arg)
-            time.sleep(0.15)
-            return self._send(200, {"ok": True, "status": self.device.status})
+            result = self.device.request_control(cmd, arg)
+            error = result.get("err")
+            ok = bool(result.get("ok"))
+            code = 200 if ok else {"queue": 503, "device-down": 503, "timeout": 504}.get(error, 502)
+            return self._send(code, dict(result, ok=ok, status=self.device.status))
         return self._send(404, {"error": "not found"})
 
 
