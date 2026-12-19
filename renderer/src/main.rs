@@ -145,7 +145,8 @@ fn main() -> Result<()> {
 
     loop {
         let started = Instant::now();
-        if started >= next_control {
+        let poll_control = started >= next_control;
+        if poll_control {
             next_control = started + CONTROL_POLL;
             if watch_layout {
                 if let Some(value) = data.layout_snapshot().filter(|value| value != &last_layout) {
@@ -167,6 +168,9 @@ fn main() -> Result<()> {
             let playing = data.screensaver_playing();
             dirty |= playing != saver_playing;
             saver_playing = playing;
+        }
+        let data_updated = data.take_update();
+        if poll_control || data_updated {
             if !saver_playing {
                 let visible = notifier.visible();
                 notifier.poll(&data.get(&notify::need()));

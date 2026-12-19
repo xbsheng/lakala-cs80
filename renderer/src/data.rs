@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -53,6 +54,7 @@ pub struct DataStore {
     host: String,
     requests: Arc<FetchQueue>,
     control: Arc<Mutex<Control>>,
+    updated: Arc<AtomicBool>,
 }
 
 impl DataStore {
@@ -64,6 +66,7 @@ impl DataStore {
         let host = host.trim_end_matches('/').to_string();
         let requests = Arc::new(FetchQueue::default());
         let control = Arc::new(Mutex::new(Control::default()));
+        let updated = Arc::new(AtomicBool::new(false));
 
         // layout / screensaver 也放到后台轮询：它们绝不能卡住渲染循环。
         {
@@ -104,14 +107,23 @@ impl DataStore {
         for external in [true, false, false] {
             let host = host.clone();
             let requests = requests.clone();
-            thread::spawn(move || fetch_worker(&host, &requests, external, timeout));
+            let updated = updated.clone();
+            let renderer = thread::current();
+            thread::spawn(move || {
+                fetch_worker(&host, &requests, external, timeout, &updated, &renderer);
+            });
         }
 
         Self {
             host,
             requests,
             control,
+            updated,
         }
+    }
+
+    pub fn take_update(&self) -> bool {
+        self.updated.swap(false, Ordering::Relaxed)
     }
 
     /// 只在启动时阻塞一次；运行中轮询走 `layout_snapshot`。
@@ -201,7 +213,14 @@ fn is_external(path: &str) -> bool {
     )
 }
 
-fn fetch_worker(host: &str, queue: &FetchQueue, external: bool, timeout: Duration) {
+fn fetch_worker(
+    host: &str,
+    queue: &FetchQueue,
+    external: bool,
+    timeout: Duration,
+    updated: &AtomicBool,
+    renderer: &thread::Thread,
+) {
     let agent = ureq::AgentBuilder::new().timeout(timeout).build();
     let (lock, ready) = queue;
     loop {
@@ -254,6 +273,9 @@ fn fetch_worker(host: &str, queue: &FetchQueue, external: bool, timeout: Duratio
         requests.running.remove(&path);
         if let Some(entry) = requests.entries.get_mut(&path) {
             update_entry(entry, result, kind, ttl);
+            drop(requests);
+            updated.store(true, Ordering::Relaxed);
+            renderer.unpark();
         }
     }
 }
