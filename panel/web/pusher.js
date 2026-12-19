@@ -1,5 +1,5 @@
 // 设备像素推送：把每个格子的 canvas 拼成整帧 800×1280，只发脏的 32×16 tile。
-import { CELL, H, ROWS, W, COLS, activePage, loadPageModule, state, postBinary } from './core.js';
+import { CELL, H, ROWS, W, api, activePage, loadPageModule, state, postBinary } from './core.js';
 
 const TW = 32;
 const TH = 16;
@@ -15,6 +15,8 @@ export class Pusher {
     this.canvas.height = H;
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
     this.prev = null;
+    this.prevSeq = null;
+    this.revision = 0;
     this.fullNeeded = true;
     this.busy = false;
     this.paused = false; /* 暂停提交：屏上定格，USB 保活照常 → 用来判断「屏幕自身的闪」 */
@@ -25,6 +27,7 @@ export class Pusher {
 
   markFull() {
     this.fullNeeded = true;
+    this.revision++;
   }
 
   /** tiles: Map<widgetId, HTMLCanvasElement>（各自是设备像素尺寸） */
@@ -96,17 +99,17 @@ export class Pusher {
     return tiles;
   }
 
-  async pushFull(rgba) {
+  async pushFull(rgba, headers) {
     const rgb = new Uint8Array(W * H * 3);
     for (let i = 0, j = 0, k = 0; i < W * H; i++, j += 4, k += 3) {
       rgb[k] = rgba[j];
       rgb[k + 1] = rgba[j + 1];
       rgb[k + 2] = rgba[j + 2];
     }
-    return postBinary('/api/frame', rgb, FULL_TIMEOUT);
+    return postBinary('/api/frame', rgb, FULL_TIMEOUT, headers);
   }
 
-  async pushPatch(tiles, buf) {
+  async pushPatch(tiles, buf, headers) {
     const tileBytes = TW * TH * 2;
     const ab = new ArrayBuffer(4 + tiles.length * (4 + tileBytes));
     const dv = new DataView(ab);
@@ -121,38 +124,40 @@ export class Pusher {
         for (let k = 0; k < TW; k++, off += 2) dv.setUint16(off, buf[idx + k], true);
       }
     }
-    return postBinary('/api/patch', new Uint8Array(ab), PATCH_TIMEOUT);
+    return postBinary('/api/patch', new Uint8Array(ab), PATCH_TIMEOUT, headers);
   }
 
   async tick(tiles) {
     if (this.busy || this.paused || !state.layout) return;
     this.busy = true;
     try {
+      const status = await api('/api/push/status', { signal: AbortSignal.timeout(PATCH_TIMEOUT) });
+      if (!status.ready || status.pending !== null) return;
+      if (status.session !== this.session || status.need_full || status.completed !== this.prevSeq) {
+        this.markFull();
+      }
+      this.session = status.session;
+      const revision = this.revision;
       await this.compose(tiles);
+      if (this.paused || revision !== this.revision) return;
       const img = this.ctx.getImageData(0, 0, W, H).data;
       const buf = this.toBgr565(img);
       const t0 = performance.now();
-      let res;
-      if (this.fullNeeded || !this.prev) {
-        res = await this.pushFull(img);
-        if (res && res.ok !== false) this.fullNeeded = false;
-        this.stats = { wire: 0, ms: Math.round(performance.now() - t0), tiles: 0, kind: 'full', ok: res && res.ok };
-      } else {
-        const dirty = this.diff(this.prev, buf);
-        if (dirty.length && dirty.length <= 120) {
-          res = await this.pushPatch(dirty, buf);
-          this.stats = { wire: 0, ms: Math.round(performance.now() - t0), tiles: dirty.length, kind: 'patch', ok: res && res.ok };
-        } else if (dirty.length) {
-          res = await this.pushFull(img);
-          this.stats = { wire: 0, ms: Math.round(performance.now() - t0), tiles: 0, kind: 'full', ok: res && res.ok };
-        } else {
-          this.stats = { ...this.stats, ms: Math.round(performance.now() - t0) };
-          res = { ok: true };
-        }
+      const headers = { 'X-CS80-Session': this.session };
+      const dirty = this.fullNeeded || !this.prev ? null : this.diff(this.prev, buf);
+      if (dirty && !dirty.length) return;
+      const patch = dirty && dirty.length <= 120;
+      if (patch) headers['X-CS80-Base'] = String(this.prevSeq);
+      const res = patch ? await this.pushPatch(dirty, buf, headers) : await this.pushFull(img, headers);
+      if (res.queued && revision === this.revision) {
+        this.prev = buf;
+        this.prevSeq = res.accepted;
+        this.fullNeeded = false;
       }
-      // 只有被 host 接收（入队）才推进 prev。入队失败/超时就保留旧 prev，
-      // 下一轮 diff 会把漏掉的 tile 一起带上（超过 120 个 tile 会自动走整帧）。
-      if (!res || res.ok !== false) this.prev = buf;
+      this.stats = {
+        wire: 0, ms: Math.round(performance.now() - t0), tiles: patch ? dirty.length : 0,
+        kind: patch ? 'patch' : 'full', ok: res.queued,
+      };
       if (this.onStats) this.onStats(this.stats);
     } catch (e) {
       if (this.onStats) this.onStats({ ...this.stats, kind: 'error', error: String(e) });

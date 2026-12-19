@@ -664,6 +664,7 @@ static int push_full(link_t *l, uint32_t *wire, uint32_t *ms) {
    * 接收超时时固件 3 s 才回 status=8；裸块 512032 不是 512 整数倍，能绕过 ZLP 坑。
    * USB 全速（12 Mbps）下 2 MB 裸块 ≈1.7 s，而 LZ4 踩坑要 3 s 超时 + 再发 1.7 s；
    * host 检测到 speed<480 会设 CS80_RAW_FULL=1，直接走裸块。 */
+  fbuf_valid = 0;
   int skip_lz4 = now_ms() < lz4_bad_until || getenv("CS80_RAW_FULL") != NULL;
   for (int attempt = 0; attempt < 3; attempt++) {
     int raw_mode = attempt == 1 ? 1 : (attempt == 0 ? skip_lz4 : 0);
@@ -682,7 +683,6 @@ static int push_full(link_t *l, uint32_t *wire, uint32_t *ms) {
 static int push_patch(link_t *l, const uint8_t *tiles, uint32_t count, uint32_t *wire, uint32_t *ms) {
   static uint8_t *raw;
   static char *comp;
-  static uint8_t *bak;  /* 影子回滚用：失败时把 tile 原来的像素放回去 */
   static int cap;
   if (!fbuf_valid) return -1;
   uint32_t raw_len = 8 + count * (TILE_BYTES + 8);
@@ -692,9 +692,8 @@ static int push_patch(link_t *l, const uint8_t *tiles, uint32_t count, uint32_t 
     cap = LZ4_compressBound(BLOCK_BYTES);
     raw = malloc(BLOCK_BYTES);
     comp = malloc(cap);
-    bak = malloc((size_t)MAX_TILES * TILE_BYTES);
-    if (!raw || !comp || !bak) return -3;
   }
+  if (!raw || !comp) return -3;
   if (debug) fprintf(stderr, "patch: count=%u fbuf_valid=%d hash=%#x\n", count, fbuf_valid, fbuf_hash);
   wr32(raw, 0); /* target 哈希稍后填 */
   uint8_t *out = raw + 8;
@@ -711,10 +710,9 @@ static int push_patch(link_t *l, const uint8_t *tiles, uint32_t count, uint32_t 
     out[6] = TILE_H;
     out[7] = 0;
     memcpy(out + 8, t + 4, TILE_BYTES);
-    /* 同步到影子 framebuffer（先备份原像素，失败时回滚） */
+    /* 同步到影子 framebuffer；拒帧后由下一张整帧重建。 */
     for (uint32_t row = 0; row < TILE_H; row++) {
       uint8_t *dst = (uint8_t *)fbuf + ((y + row) * WIDTH + x) * 2u;
-      memcpy(bak + i * TILE_BYTES + row * TILE_W * 2u, dst, TILE_W * 2u);
       memcpy(dst, t + 4 + row * TILE_W * 2u, TILE_W * 2u);
     }
     out += 8 + TILE_BYTES;
@@ -756,15 +754,6 @@ static int push_patch(link_t *l, const uint8_t *tiles, uint32_t count, uint32_t 
     }
     fbuf_hash = target;
     return 0;
-  }
-  /* 失败：把刚才写进影子的 tile 回滚，保持 fbuf_valid=1。
-   * 这样浏览器保留 prev 后重试同一块 patch 即可，不必每失败一次就推 2 MB 整帧。 */
-  for (uint32_t i = 0; i < count; i++) {
-    const uint8_t *t = tiles + i * TILE_MSG;
-    uint16_t x = (uint16_t)(t[0] | t[1] << 8), y = (uint16_t)(t[2] | t[3] << 8);
-    for (uint32_t row = 0; row < TILE_H; row++)
-      memcpy((uint8_t *)fbuf + ((y + row) * WIDTH + x) * 2u, bak + i * TILE_BYTES + row * TILE_W * 2u,
-             TILE_W * 2u);
   }
   return -7;
 }
@@ -982,9 +971,10 @@ int main(int argc, char **argv) {
       }
       static uint8_t *tiles;
       if (!tiles) tiles = malloc((size_t)MAX_TILES * TILE_MSG);
-      if (read_exact(tiles, (size_t)count * TILE_MSG)) break;
+      if (!tiles || read_exact(tiles, (size_t)count * TILE_MSG)) break;
       uint32_t wire = 0, ms = 0;
       int r = push_patch(&l, tiles, count, &wire, &ms);
+      if (r != 0) fbuf_valid = 0;
       json("{\"event\":\"patch\",\"n\":%u,\"ok\":%d,\"code\":%d,\"status\":%u,\"tiles\":%u,\"wire\":%u,\"ms\":%u,\"rx\":%u,\"dec\":%u,\"draw\":%u,\"heap\":%u}", ++patch_n, r == 0, r,
            reply_body[0], count, wire, ms, reply_body[1], reply_body[2], reply_body[3], reply_body[4]);
       if (r == -1) json("{\"event\":\"hint\",\"msg\":\"need full frame first\"}");

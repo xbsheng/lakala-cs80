@@ -93,13 +93,10 @@ function paintDevice(st) {
     up ? '设备在线' : st.device === 'connecting' ? '连接设备…' : st.device === 'host-down' ? 'host 未运行' : '设备离线';
   // 设备重新上线（拔插/休眠唤醒后 sidecar 重启）→ 必须整帧重推，设备端 framebuffer 状态已丢
   if (up && wasUp === false) {
-    pusher.markFull();
     toastDevice('设备已重连，重推整帧');
   }
   wasUp = up;
-  // 局部更新失败（设备换了/固件重启导致 base 哈希不匹配）→ 退回整帧
   const side = st.sidecar || {};
-  if ((side.event === 'patch' || side.event === 'frame') && side.ok === 0) pusher.markFull();
   const b = st.state && st.state.brightness;
   if (typeof b === 'number') {
     el('#brightness').value = b;
@@ -127,12 +124,7 @@ function paintDevice(st) {
     : `未连上设备${st.reason ? '（' + st.reason + '）' : ''}<br>检查 Type-C 数据线 / 供电 / 官方上位机是否占着串口。<br>
        日志 <code>${(st.logs && st.logs.sidecar) || '~/.cs80_panel/sidecar.log'}</code>`;
 
-  // sidecar 重连（device 重启/拔插）后设备丢了帧状态 → 整帧重推
-  if (pusher.session !== null && st.session !== pusher.session) {
-    pusher.markFull();
-    toastDevice('设备重连，已整帧重推');
-  }
-  pusher.session = st.session;
+
 }
 
 async function boot() {

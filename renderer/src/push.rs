@@ -1,5 +1,5 @@
-use anyhow::Result;
-use serde_json::Value;
+use anyhow::{Context, Result};
+use serde::Deserialize;
 use skia_safe::{ColorType, Surface};
 
 pub const WIDTH: usize = 800;
@@ -11,12 +11,25 @@ pub struct Push {
     host: String,
     agent: ureq::Agent,
     prev: Option<Vec<u16>>,
+    prev_seq: Option<u64>,
+    session: String,
     /// 连续失败次数 / 下次重试时间：没接屏时别每帧都转 3 MB 整帧 + 刷日志。
     fail_streak: u32,
     retry_at: Option<std::time::Instant>,
     // 复用缓冲：每帧 4 MB 像素 + 2 MB BGR565 若重复分配，macOS malloc 不归还导致 RSS 翻倍。
     scratch: Vec<u16>,
     rgba: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct FrameStatus {
+    session: String,
+    ready: bool,
+    accepted: u64,
+    pending: Option<u64>,
+    completed: Option<u64>,
+    need_full: bool,
+    queued: Option<bool>,
 }
 
 impl Push {
@@ -28,6 +41,8 @@ impl Push {
             host: host.into().trim_end_matches('/').to_string(),
             agent,
             prev: None,
+            prev_seq: None,
+            session: String::new(),
             fail_streak: 0,
             retry_at: None,
             scratch: Vec::new(),
@@ -42,45 +57,60 @@ impl Push {
 
     pub fn reset(&mut self) {
         self.prev = None;
+        self.prev_seq = None;
         self.fail_streak = 0;
         self.retry_at = None;
     }
 
-    /// 返回 true 表示 host 已接收（入队）。
+    fn status(&self) -> Result<FrameStatus> {
+        Ok(self.agent.get(&format!("{}/api/push/status", self.host)).call()?.into_json()?)
+    }
+
+    /// The host assigns a sequence on enqueue. It can serve as a delta base
+    /// only once the sidecar confirms the same sequence.
     pub fn push(&mut self, surface: &mut Surface) -> bool {
-        if let Some(at) = self.retry_at {
-            if std::time::Instant::now() < at {
-                return false; // 退避中：连像素转换都省了
-            }
-            self.retry_at = None;
+        if self.backing_off() {
+            return false;
         }
+        let status = match self.status() {
+            Ok(status) => status,
+            Err(e) => {
+                self.fail(e, "status");
+                return false;
+            }
+        };
+        if !status.ready {
+            self.note_fail("push: 设备离线".into());
+            return false;
+        }
+        self.ok_reset();
+        if status.pending.is_some() {
+            return false;
+        }
+        if self.session != status.session || status.need_full || status.completed != self.prev_seq {
+            self.prev = None;
+            self.prev_seq = None;
+        }
+        self.session = status.session;
+
         let mut curr = std::mem::take(&mut self.scratch);
         curr.resize(WIDTH * HEIGHT, 0);
         self.fill_bgr565(surface, &mut curr);
-
-        let Some(prev) = self.prev.take() else {
-            let ok = self.full(surface, &curr);
-            if ok { self.prev = Some(curr); } else { self.scratch = curr; }
-            return ok;
-        };
-
-        let dirty = diff(&prev, &curr);
-        if dirty.is_empty() {
-            self.prev = Some(curr);
-            self.scratch = prev;
-            return true;
-        }
-        if dirty.len() > 120 {
-            let ok = self.full(surface, &curr);
-            if ok {
-                self.prev = Some(curr);
-                self.scratch = prev;
-            } else {
+        let dirty = self.prev.as_ref().map(|prev| diff(prev, &curr));
+        match dirty {
+            Some(ref dirty) if dirty.is_empty() => {
                 self.scratch = curr;
+                return true;
             }
-            return ok;
+            Some(dirty) if dirty.len() <= 120 => self.patch(dirty, curr),
+            _ => {
+                let rgb = self.rgb888(surface);
+                self.submit("/api/frame", &rgb, curr)
+            }
         }
+    }
 
+    fn patch(&mut self, dirty: Vec<(usize, usize)>, curr: Vec<u16>) -> bool {
         let mut body = Vec::with_capacity(4 + dirty.len() * (4 + TILE_W * TILE_H * 2));
         body.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
         for (tx, ty) in dirty {
@@ -94,44 +124,23 @@ impl Push {
                 }
             }
         }
-        match self.post("/api/patch", &body) {
-            Ok(true) => {
-                self.ok_reset();
-                self.prev = Some(curr);
-                self.scratch = prev;
-                true
-            }
-            Ok(false) => {
-                self.reject("patch");
-                self.prev = None;
-                self.scratch = curr;
-                false
-            }
-            Err(e) => {
-                self.fail(e, "patch");
-                self.prev = None;
-                self.scratch = curr;
-                false
-            }
-        }
+        self.submit("/api/patch", &body, curr)
     }
 
-    fn full(&mut self, surface: &mut Surface, curr: &[u16]) -> bool {
-        let rgb = self.rgb888(surface);
-        match self.post("/api/frame", &rgb) {
-            Ok(true) => {
-                self.ok_reset();
-                self.prev = Some(curr.to_vec());
+    fn submit(&mut self, path: &str, body: &[u8], curr: Vec<u16>) -> bool {
+        match self.post(path, body) {
+            Ok(Some(seq)) => {
+                self.prev_seq = Some(seq);
+                self.scratch = self.prev.replace(curr).unwrap_or_default();
                 true
             }
-            Ok(false) => {
-                self.reject("full");
-                self.prev = None;
+            Ok(None) => {
+                self.scratch = curr;
                 false
             }
             Err(e) => {
-                self.fail(e, "full");
-                self.prev = None;
+                self.scratch = curr;
+                self.fail(e, path);
                 false
             }
         }
@@ -152,11 +161,6 @@ impl Push {
         self.note_fail(format!("push {what}: {e}"));
     }
 
-    /// host 回了 ok=false：设备没接 / 掉线 / 固件拒收。
-    fn reject(&mut self, what: &str) {
-        self.note_fail(format!("push {what}: host 拒绝（设备未连接？）"));
-    }
-
     fn ok_reset(&mut self) {
         if self.fail_streak > 0 {
             eprintln!("push 恢复（之前连续失败 {} 次）", self.fail_streak);
@@ -165,14 +169,19 @@ impl Push {
         self.retry_at = None;
     }
 
-    fn post(&self, path: &str, body: &[u8]) -> Result<bool> {
-        let resp = self
-            .agent
-            .post(&format!("{}{}", self.host, path))
+    fn post(&self, path: &str, body: &[u8]) -> Result<Option<u64>> {
+        let mut req = self.agent.post(&format!("{}{path}", self.host))
             .set("Content-Type", "application/octet-stream")
-            .send_bytes(body)?;
-        let v: Value = resp.into_json()?;
-        Ok(v.get("ok").and_then(Value::as_bool).unwrap_or(false))
+            .set("X-CS80-Session", &self.session);
+        if let Some(base) = self.prev_seq {
+            req = req.set("X-CS80-Base", &base.to_string());
+        }
+        let status: FrameStatus = req.send_bytes(body)?.into_json()?;
+        if status.queued.context("missing enqueue result")? {
+            Ok(Some(status.accepted))
+        } else {
+            Ok(None)
+        }
     }
 
     fn fill_rgba(&mut self, surface: &mut Surface) -> (bool, usize) {
