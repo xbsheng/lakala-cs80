@@ -15,11 +15,11 @@ use std::env;
 use std::fs;
 use std::path::PathBuf;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use serde_json::Value;
-use skia_safe::{surfaces, EncodedImageFormat, Surface};
+use skia_safe::{surfaces, Surface};
 
 use crate::assets::Assets;
 use crate::canvas::{Canvas2D, Fonts};
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
 
     let data = DataStore::new(&host);
     let watch_layout = layout_path.is_none();
-    let mut layout = load_layout(&data, layout_path.as_ref())?;
+    let (mut layout, mut last_layout) = load_layout(&data, layout_path.as_ref())?;
     let fonts = Fonts::new();
     let theme = Theme::default();
     let mut assets = Assets::new();
@@ -93,8 +93,11 @@ fn main() -> Result<()> {
 
     let mut surface = make_surface();
     if once {
-        render_page(&mut surface, layout.active_page(), &data, &fonts, &theme, &mut assets);
-        let png = encode_png(&mut surface);
+        let values = page_values(layout.active_page(), &data);
+        render_page(
+            &mut surface, layout.active_page(), &values, &fonts, &theme, &mut assets,
+        );
+        let png = preview::encode_png(surface.image_snapshot());
         fs::write(&out, &png)?;
         println!("wrote {out} ({} bytes)", png.len());
         if push_enabled {
@@ -116,116 +119,170 @@ fn main() -> Result<()> {
         None
     };
 
-    let mut pusher = if push_enabled {
+    let encoder = preview.as_ref().cloned().map(preview::Encoder::new);
+    let mut pusher = push_enabled.then(|| push::Worker::new(&host));
+    if push_enabled {
         println!("push: enabled -> {host}");
-        Some(Push::new(&host))
-    } else {
-        None
-    };
+    }
+    println!(
+        "renderer: layout={} fps={fps} push={push_enabled}",
+        layout.active_page().map(|p| p.id.as_str()).unwrap_or("-")
+    );
 
+    // Host layout and screensaver state already arrive via a background poll.
+    // Check its snapshot and refresh widget inputs without painting static pages.
+    const CONTROL_POLL: Duration = Duration::from_millis(200);
+    let frame_time = Duration::from_secs_f32(1.0 / fps.max(0.2));
+    let mut next_control = Instant::now();
+    let mut next_clock = next_control;
+    let mut last_frame = None;
+    let mut values = Vec::new();
+    let mut layout_generation = 0;
+    let mut saver_playing = false;
+    let mut dirty = true;
+    let mut active_preview_dirty = true;
     let mut preview_surface = None;
-    let mut last_layout = serde_json::to_string(&layout)?;
-    let mut last_poll = Instant::now();
-    println!("renderer: layout={} fps={fps} push={push_enabled}", layout.active_page().map(|p| p.id.as_str()).unwrap_or("-"));
 
     loop {
         let started = Instant::now();
-        let max_fps = fps.max(0.2);
-        // 没人看预览、推帧又在退避 → 10 Hz 渲染纯属空转，降到 1 Hz。
-        let preview_live = preview
-            .as_ref()
-            .map(|p| p.lock().unwrap().live(started))
-            .unwrap_or(false);
-        let idle = !preview_live
-            && pusher.as_ref().map(|p| p.backing_off()).unwrap_or(true)
-            && !notifier.visible();
-        let frame_time = if idle {
-            Duration::from_secs(1)
-        } else if page_animated(&layout) || notifier.visible() {
-            Duration::from_secs_f32(1.0 / max_fps)
-        } else {
-            Duration::from_secs(1)
-        };
-        if watch_layout && last_poll.elapsed() >= Duration::from_secs(2) {
-            last_poll = Instant::now();
-            if let Some(v) = data.layout_snapshot() {
-                let s = serde_json::to_string(&v)?;
-                if s != last_layout {
-                    match serde_json::from_value::<Layout>(v) {
+        if started >= next_control {
+            next_control = started + CONTROL_POLL;
+            if watch_layout {
+                if let Some(value) = data.layout_snapshot().filter(|value| value != &last_layout) {
+                    match serde_json::from_value::<Layout>(value.clone()) {
                         Ok(next) => {
-                            println!("layout changed -> {}", next.active_page().map(|p| p.id.as_str()).unwrap_or("-"));
-                            last_layout = s;
                             layout = next;
-                            if let Some(p) = &preview {
-                                p.lock().unwrap().set_layout(&layout);
+                            layout_generation += 1;
+                            dirty = true;
+                            if let Some(state) = &preview {
+                                state.lock().unwrap().set_layout(&layout);
                             }
-                            if let Some(p) = &mut pusher { p.reset(); }
                         }
                         Err(e) => eprintln!("layout parse: {e}"),
                     }
+                    last_layout = value;
                 }
             }
-        }
 
-        let saver_playing = data.screensaver_playing();
-
-        render_page(&mut surface, layout.active_page(), &data, &fonts, &theme, &mut assets);
-        // 通知横幅叠在页面之上（屏保期间不画，随推帧一起停）。
-        if !saver_playing {
-            notifier.poll(&data.get(&notify::need()));
-            if notifier.visible() {
-                let mut c = Canvas2D::new(surface.canvas(), &fonts);
-                notifier.draw(&mut c, &theme, &mut assets);
+            let playing = data.screensaver_playing();
+            dirty |= playing != saver_playing;
+            saver_playing = playing;
+            if !saver_playing {
+                let visible = notifier.visible();
+                notifier.poll(&data.get(&notify::need()));
+                dirty |= visible != notifier.visible();
+            }
+            let latest = page_values(layout.active_page(), &data);
+            if latest != values {
+                values = latest;
+                dirty = true;
             }
         }
-        if let Some(p) = &preview {
-            // 弹窗动画期间预览跟着 10 Hz 刷新，否则编辑器里看到的是跳帧。
-            let preview_every = if notifier.visible() {
+
+        let active = layout.active_page();
+        let overlay = notifier.visible() && !saver_playing;
+        let preview_live = preview.as_ref()
+            .is_some_and(|state| state.lock().unwrap().active_live(started));
+        let device_live = pusher.as_ref().is_some_and(push::Worker::available);
+        let refresh = if overlay {
+            Some(Refresh::Animation)
+        } else if preview_live || device_live {
+            page_refresh(active, &values)
+        } else {
+            None
+        };
+        let deadline = |last_frame: Option<Instant>, next_clock| match refresh {
+            Some(Refresh::Animation) => last_frame.map(|at| at + frame_time),
+            Some(Refresh::Second) => Some(next_clock),
+            None => None,
+        };
+        let mut next_frame = deadline(last_frame, next_clock);
+        let draw = dirty || next_frame.is_some_and(|at| started >= at);
+        if draw {
+            if refresh == Some(Refresh::Second) {
+                let epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                next_clock = Instant::now() + Duration::from_nanos(1_000_000_000 - epoch.subsec_nanos() as u64);
+            }
+            render_page(&mut surface, active, &values, &fonts, &theme, &mut assets);
+            if overlay {
+                let mut canvas = Canvas2D::new(surface.canvas(), &fonts);
+                notifier.draw(&mut canvas, &theme, &mut assets);
+            }
+            if let Some(worker) = &mut pusher {
+                worker.publish(&mut surface, layout_generation);
+            }
+            dirty = false;
+            active_preview_dirty = true;
+            last_frame = Some(started);
+            next_frame = deadline(last_frame, next_clock);
+        }
+
+        let preview_work = preview.as_ref().zip(encoder.as_ref()).filter(|(_, encoder)| encoder.idle());
+        if let Some((state, encoder)) = preview_work {
+            let refresh = if overlay {
                 Duration::from_millis(100)
             } else {
                 Duration::from_secs(1)
             };
-            let now = Instant::now();
-            let (active_due, requested) = {
-                let mut state = p.lock().unwrap();
-                (state.active_due(now, preview_every), state.next_page(now))
+            let (generation, active_due, requested) = {
+                let mut state = state.lock().unwrap();
+                (
+                    state.generation(),
+                    state.active_due(started, refresh, active_preview_dirty),
+                    state.next_page(started),
+                )
             };
-            if active_due {
-                let png = encode_png(&mut surface);
-                p.lock().unwrap().publish_active(png);
-            }
-            // 每帧最多额外渲染一个预览页，独立于设备推帧。
-            if let Some(page) = requested.and_then(|id| layout.pages.iter().find(|p| p.id == id)) {
+            let active_image = active_due.then(|| surface.image_snapshot());
+            let page_image = requested.and_then(|id| {
+                let page = layout.pages.iter().find(|page| page.id == id)?;
+                let values = page_values(Some(page), &data);
                 let pv = preview_surface.get_or_insert_with(make_surface);
-                render_page(pv, Some(page), &data, &fonts, &theme, &mut assets);
-                let png = encode_png(pv);
-                p.lock().unwrap().publish_page(&page.id, png);
+                render_page(pv, Some(page), &values, &fonts, &theme, &mut assets);
+                Some((id, pv.image_snapshot()))
+            });
+            if active_image.is_some() || page_image.is_some() {
+                encoder.submit(preview::EncodeBatch {
+                    generation,
+                    active: active_image,
+                    page: page_image,
+                });
+                active_preview_dirty &= !active_due;
             }
         }
-
-        if let Some(p) = &mut pusher {
-            p.push(&mut surface);
+        if draw {
+            perf::elapsed("frame", Some(started));
         }
-        perf::elapsed("frame", Some(started));
-        thread::sleep(frame_time.saturating_sub(started.elapsed()));
+        let wake = next_frame.map_or(next_control, |at| at.min(next_control));
+        thread::park_timeout(wake.saturating_duration_since(Instant::now()));
     }
 }
 
-fn page_animated(layout: &Layout) -> bool {
-    layout
-        .active_page()
-        .map(|p| {
-            p.widgets.iter().any(|w| {
-                matches!(
-                    w.kind.as_str(),
-                    "clock" | "clock_dial" | "runcat" | "runcat_bar" | "agent"
-                )
-            })
-        })
-        .unwrap_or(false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Refresh {
+    Animation,
+    Second,
 }
 
-fn load_layout(store: &DataStore, path: Option<&PathBuf>) -> Result<Layout> {
+fn page_refresh(page: Option<&LayoutPage>, values: &[Value]) -> Option<Refresh> {
+    let page = page?;
+    let has_widget = |kinds: &[&str]| page.widgets.iter().any(|w| kinds.contains(&w.kind.as_str()));
+    let agent_pulse = page.widgets.iter().zip(values).any(|(widget, value)| {
+        widget.kind == "agent" && value["items"].as_array().is_some_and(|items| {
+            items.iter().any(|item| item["display"]["blink"].as_bool() == Some(true))
+        })
+    });
+    if has_widget(&["runcat", "runcat_bar"]) || agent_pulse {
+        Some(Refresh::Animation)
+    } else if has_widget(&["clock", "clock_dial", "timer", "news", "stock"])
+        || pages::rust_page(page).is_some()
+    {
+        Some(Refresh::Second)
+    } else {
+        None
+    }
+}
+
+fn load_layout(store: &DataStore, path: Option<&PathBuf>) -> Result<(Layout, Value)> {
     let value = if let Some(path) = path {
         serde_json::from_str::<Value>(&fs::read_to_string(path)?)?
     } else {
@@ -238,7 +295,7 @@ fn load_layout(store: &DataStore, path: Option<&PathBuf>) -> Result<Layout> {
             }
         }
     };
-    Ok(serde_json::from_value(value)?)
+    Ok((serde_json::from_value(value.clone())?, value))
 }
 
 fn make_surface() -> Surface {
@@ -246,47 +303,72 @@ fn make_surface() -> Surface {
     surfaces::raster_n32_premul((push::WIDTH as i32, push::HEIGHT as i32)).expect("surface")
 }
 
+fn page_values(page: Option<&LayoutPage>, data: &DataStore) -> Vec<Value> {
+    fn last_value(data: &DataStore, needs: Vec<data::Need>) -> Value {
+        needs.into_iter().map(|need| data.get(&need)).last().unwrap_or(Value::Null)
+    }
+
+    match page {
+        Some(page) if page.kind == "grid" => page.widgets.iter()
+            .map(|widget| last_value(data, widgets::needs(widget)))
+            .collect(),
+        Some(page) => vec![last_value(data, pages::needs(page))],
+        None => Vec::new(),
+    }
+}
+
 fn render_page(
     surface: &mut Surface,
     page: Option<&LayoutPage>,
-    data: &DataStore,
+    values: &[Value],
     fonts: &Fonts,
     theme: &Theme,
     assets: &mut Assets,
 ) {
     let started = perf::start();
-    let canvas = surface.canvas();
-    canvas.clear(theme.bg);
-    let mut c = Canvas2D::new(canvas, fonts);
-    if let Some(page) = page {
-        if page.kind == "grid" {
-            for w in &page.widgets {
-                let mut value = Value::Null;
-                for need in widgets::needs(w) {
-                    value = data.get(&need);
+    let previous_pixels = started.and_then(|_| surface.peek_pixels().map(|pixels| pixels.addr()));
+    {
+        let canvas = surface.canvas();
+        canvas.clear(theme.bg);
+        let mut c = Canvas2D::new(canvas, fonts);
+        if let Some(page) = page {
+            if page.kind == "grid" {
+                for (widget, value) in page.widgets.iter().zip(values) {
+                    widgets::draw(widget, &mut c, value, theme, assets);
                 }
-                widgets::draw(w, &mut c, &value, theme, assets);
+            } else {
+                pages::draw(page, &mut c, &values[0], 800.0, 1280.0, theme);
             }
-        } else {
-            let mut value = Value::Null;
-            for need in pages::needs(page) {
-                value = data.get(&need);
-            }
-            pages::draw(page, &mut c, &value, 800.0, 1280.0, theme);
+        }
+    }
+    if let Some(previous_pixels) = previous_pixels {
+        if surface.peek_pixels().is_some_and(|pixels| pixels.addr() != previous_pixels) {
+            perf::buffer(push::WIDTH * push::HEIGHT * 4);
         }
     }
     perf::elapsed("render", started);
 }
 
-// raster surface 走 encode_to_data 没有替代 API（新 API 针对 GPU 上下文），保持弃用但可用。
-#[allow(deprecated)]
-fn encode_png(surface: &mut Surface) -> Vec<u8> {
-    let started = perf::start();
-    let image = surface.image_snapshot();
-    let png = image
-        .encode_to_data(EncodedImageFormat::PNG)
-        .map(|d| d.as_bytes().to_vec())
-        .unwrap_or_default();
-    perf::elapsed("png", started);
-    png
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn refresh_tracks_clock_ticks_and_agent_animation_without_redrawing_static_pages() {
+        let page = |kind| serde_json::from_value::<LayoutPage>(json!({
+            "id": "fixture", "type": "grid", "widgets": [
+                {"id": "content", "type": kind, "cell": [0, 0, 1, 1]},
+            ],
+        })).unwrap();
+        assert_eq!(page_refresh(Some(&page("note")), &[]), None);
+        assert_eq!(
+            page_refresh(Some(&page("clock")), &[]),
+            Some(Refresh::Second),
+        );
+        let agent = page("agent");
+        assert_eq!(page_refresh(Some(&agent), &[json!({"items": []})]), None);
+        let running = [json!({"items": [{"display": {"blink": true}}]})];
+        assert_eq!(page_refresh(Some(&agent), &running), Some(Refresh::Animation));
+    }
 }

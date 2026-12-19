@@ -1,11 +1,15 @@
 use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use skia_safe::{EncodedImageFormat, Image};
 use tiny_http::{Header, Method, Response, Server, StatusCode};
 
 use crate::layout::Layout;
+use crate::perf;
 
 const MAX_REQUESTED: usize = 8;
 const LEASE: Duration = Duration::from_secs(10);
@@ -23,6 +27,7 @@ struct Requested {
 }
 
 pub struct Preview {
+    generation: u64,
     revision: String,
     pages: Vec<String>,
     active: String,
@@ -34,6 +39,7 @@ pub struct Preview {
 impl Preview {
     fn new(layout: &Layout) -> Self {
         let mut preview = Self {
+            generation: 0,
             revision: String::new(),
             pages: Vec::new(),
             active: String::new(),
@@ -52,26 +58,31 @@ impl Preview {
             .map(|page| page.id.as_str())
             .unwrap_or("");
         if self.revision != revision || layout.layout_revision.is_none() {
+            self.generation += 1;
             self.revision = revision.to_owned();
             self.pages = layout.pages.iter().map(|page| page.id.clone()).collect();
             self.requested.clear();
             self.active_frame = None;
         }
         if self.active != active {
+            self.generation += 1;
             self.active = active.to_owned();
             self.active_frame = None;
         }
     }
 
-    pub fn live(&self, now: Instant) -> bool {
-        self.active_frame.is_none()
-            || self.active_seen.is_some_and(|seen| now.duration_since(seen) < LEASE)
-            || self.requested.iter().any(|page| now.duration_since(page.seen) < LEASE)
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
-    pub fn active_due(&self, now: Instant, refresh: Duration) -> bool {
+    pub fn active_live(&self, now: Instant) -> bool {
+        self.active_frame.is_none()
+            || self.active_seen.is_some_and(|seen| now.duration_since(seen) < LEASE)
+    }
+
+    pub fn active_due(&self, now: Instant, refresh: Duration, dirty: bool) -> bool {
         self.active_frame.as_ref().is_none_or(|frame| {
-            self.active_seen.is_some_and(|seen| now.duration_since(seen) < LEASE)
+            dirty && self.active_seen.is_some_and(|seen| now.duration_since(seen) < LEASE)
                 && now.duration_since(frame.at) >= refresh
         })
     }
@@ -132,6 +143,77 @@ impl Preview {
     }
 }
 
+pub struct EncodeBatch {
+    pub generation: u64,
+    pub active: Option<Image>,
+    pub page: Option<(String, Image)>,
+}
+
+pub struct Encoder {
+    sender: Option<SyncSender<EncodeBatch>>,
+    busy: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Encoder {
+    pub fn new(preview: Arc<Mutex<Preview>>) -> Self {
+        let (sender, receiver) = mpsc::sync_channel::<EncodeBatch>(1);
+        let busy = Arc::new(AtomicBool::new(false));
+        let encoding = Arc::clone(&busy);
+        let renderer = thread::current();
+        let thread = thread::spawn(move || {
+            while let Ok(batch) = receiver.recv() {
+                if preview.lock().unwrap().generation() == batch.generation {
+                    if let Some(image) = batch.active {
+                        let png = encode_png(image);
+                        let mut state = preview.lock().unwrap();
+                        if state.generation() == batch.generation {
+                            state.publish_active(png);
+                        }
+                    }
+                    if let Some((id, image)) = batch.page {
+                        let png = encode_png(image);
+                        let mut state = preview.lock().unwrap();
+                        if state.generation() == batch.generation {
+                            state.publish_page(&id, png);
+                        }
+                    }
+                }
+                encoding.store(false, Ordering::Release);
+                renderer.unpark();
+            }
+        });
+        Self { sender: Some(sender), busy, thread: Some(thread) }
+    }
+
+    pub fn idle(&self) -> bool {
+        !self.busy.load(Ordering::Acquire)
+    }
+
+    pub fn submit(&self, batch: EncodeBatch) {
+        self.busy.store(true, Ordering::Release);
+        self.sender.as_ref().unwrap().try_send(batch).expect("idle encoder");
+    }
+}
+
+impl Drop for Encoder {
+    fn drop(&mut self) {
+        self.sender.take();
+        self.thread.take().unwrap().join().expect("encoder thread");
+    }
+}
+
+#[allow(deprecated)]
+pub fn encode_png(image: Image) -> Vec<u8> {
+    let started = perf::start();
+    let png = image
+        .encode_to_data(EncodedImageFormat::PNG)
+        .map(|data| data.as_bytes().to_vec())
+        .unwrap_or_default();
+    perf::elapsed("png", started);
+    png
+}
+
 fn frame_response(frame: &Option<Frame>) -> (u16, Option<Arc<[u8]>>) {
     match frame {
         Some(frame) => (200, Some(Arc::clone(&frame.png))),
@@ -179,6 +261,7 @@ pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> Option<Arc<Mute
     };
     let preview = Arc::new(Mutex::new(Preview::new(layout)));
     let shared = Arc::clone(&preview);
+    let renderer = thread::current();
     thread::spawn(move || {
         for request in server.incoming_requests() {
             let url = request.url();
@@ -212,6 +295,9 @@ pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> Option<Arc<Mute
                         match key {
                             Some((id, revision)) => {
                                 let (status, png) = state.get(&id, &revision, Instant::now());
+                                if revision == state.revision && matches!(status, 200 | 202) {
+                                    renderer.unpark();
+                                }
                                 (id, revision, status, png)
                             }
                             None => (String::new(), String::new(), 400, None),
@@ -326,5 +412,21 @@ mod tests {
         assert_eq!(state.next_page(now).as_deref(), Some("page 2"));
         assert!(state.next_page(now + LEASE).is_none());
         assert!(state.requested.is_empty());
+    }
+
+    #[test]
+    fn encoder_discards_a_batch_from_an_older_layout_generation() {
+        let preview = Arc::new(Mutex::new(Preview::new(&layout("page 0", "r1", 2))));
+        let mut surface = crate::make_surface();
+        let generation = preview.lock().unwrap().generation();
+        preview.lock().unwrap().set_layout(&layout("page 0", "r2", 2));
+        let encoder = Encoder::new(Arc::clone(&preview));
+        encoder.submit(EncodeBatch {
+            generation,
+            active: Some(surface.image_snapshot()),
+            page: None,
+        });
+        drop(encoder);
+        assert_eq!(preview.lock().unwrap().get("page 0", "r2", Instant::now()), (202, None));
     }
 }

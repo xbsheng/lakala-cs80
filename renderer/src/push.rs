@@ -2,6 +2,10 @@ use anyhow::{Context, Result};
 use serde::Deserialize;
 use crate::perf;
 use skia_safe::{ColorType, Surface};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 pub const WIDTH: usize = 800;
 pub const HEIGHT: usize = 1280;
@@ -14,6 +18,8 @@ pub struct Push {
     prev: Vec<u16>,
     prev_seq: Option<u64>,
     ack_started: Option<std::time::Instant>,
+    available: bool,
+    pending: bool,
     session: String,
     client_id: String,
     lease: String,
@@ -54,6 +60,8 @@ impl Push {
             prev: Vec::new(),
             prev_seq: None,
             ack_started: None,
+            available: false,
+            pending: false,
             session: String::new(),
             client_id: format!("{}-{started}", std::process::id()),
             lease: String::new(),
@@ -67,15 +75,13 @@ impl Push {
     }
 
     /// 退避中 = 这一帧无论渲染得多漂亮也发不出去（没接屏 / 设备掉线）。
-    pub fn backing_off(&self) -> bool {
+    fn backing_off(&self) -> bool {
         self.retry_at.map(|at| std::time::Instant::now() < at).unwrap_or(false)
     }
 
-    pub fn reset(&mut self) {
+    fn reset_base(&mut self) {
         self.prev_seq = None;
         self.ack_started = None;
-        self.fail_streak = 0;
-        self.retry_at = None;
     }
 
     fn claim(&self) -> Result<FrameStatus> {
@@ -107,7 +113,19 @@ impl Push {
     /// The host assigns a sequence on enqueue. It can serve as a delta base
     /// only once the sidecar confirms the same sequence.
     pub fn push(&mut self, surface: &mut Surface) -> bool {
+        if !self.poll() {
+            return false;
+        }
+        let pixmap = surface.peek_pixels().expect("raster pixels");
+        self.push_pixels(
+            pixmap.bytes().expect("pixels"),
+            pixmap.info().color_type() == ColorType::BGRA8888,
+        )
+    }
+
+    fn poll(&mut self) -> bool {
         if self.backing_off() {
+            self.available = false;
             return false;
         }
         let started = perf::start();
@@ -116,11 +134,14 @@ impl Push {
         let status = match status {
             Ok(status) => status,
             Err(e) => {
+                self.available = false;
                 self.fail(e, "status");
                 return false;
             }
         };
         self.ok_reset();
+        self.available = status.ready && status.lease.is_some();
+        self.pending = status.pending.is_some();
         let Some(lease) = status.lease else {
             return false;
         };
@@ -132,20 +153,19 @@ impl Push {
         }
         if self.lease != lease || self.session != status.session || status.need_full ||
             status.completed != self.prev_seq {
-            self.prev_seq = None;
-            self.ack_started = None;
+            self.reset_base();
         }
         self.session = status.session;
         self.lease = lease;
 
-        let pixmap = surface.peek_pixels().expect("raster pixels");
-        self.push_pixels(
-            pixmap.bytes().expect("pixels"),
-            pixmap.info().color_type() == ColorType::BGRA8888,
-        )
+        true
     }
 
     fn push_pixels(&mut self, bytes: &[u8], bgra: bool) -> bool {
+        self.prepare_pixels(bytes, bgra).is_none_or(|path| self.submit(path))
+    }
+
+    fn prepare_pixels(&mut self, bytes: &[u8], bgra: bool) -> Option<&'static str> {
         let started = perf::start();
         if self.scratch.capacity() < WIDTH * HEIGHT {
             perf::buffer(WIDTH * HEIGHT * 2);
@@ -157,13 +177,13 @@ impl Push {
         let path = if self.prev_seq.is_some() {
             diff(&self.prev, &self.scratch, &mut self.dirty);
             if self.dirty.is_empty() {
-                return true;
+                return None;
             }
             if self.dirty.len() <= 120 { "/api/patch" } else { "/api/frame" }
         } else {
             "/api/frame"
         };
-        let body = if path == "/api/patch" {
+        if path == "/api/patch" {
             let len = 4 + self.dirty.len() * (4 + TILE_W * TILE_H * 2);
             self.patch_body.clear();
             if self.patch_body.capacity() < len {
@@ -181,7 +201,6 @@ impl Push {
                     }
                 }
             }
-            &self.patch_body
         } else {
             let started = perf::start();
             if self.rgb.capacity() < WIDTH * HEIGHT * 3 {
@@ -190,9 +209,12 @@ impl Push {
             self.rgb.resize(WIDTH * HEIGHT * 3, 0);
             fill_rgb888(bytes, bgra, &mut self.rgb);
             perf::elapsed("convert_rgb", started);
-            &self.rgb
-        };
+        }
+        Some(path)
+    }
 
+    fn submit(&mut self, path: &str) -> bool {
+        let body = if path == "/api/patch" { &self.patch_body } else { &self.rgb };
         let started = perf::start();
         let posted = self.post(path, body);
         perf::elapsed("http_submit", started);
@@ -200,6 +222,7 @@ impl Push {
             Ok(Some(seq)) => {
                 self.prev_seq = Some(seq);
                 self.ack_started = started;
+                self.pending = true;
                 std::mem::swap(&mut self.scratch, &mut self.prev);
                 true
             }
@@ -252,6 +275,119 @@ impl Push {
 
 }
 
+#[derive(Clone)]
+struct Snapshot {
+    serial: u64,
+    layout: u64,
+    bytes: Arc<Vec<u8>>,
+    bgra: bool,
+}
+
+#[derive(Default)]
+struct WorkerState {
+    latest: Mutex<Option<Snapshot>>,
+    available: AtomicBool,
+    stopping: AtomicBool,
+}
+
+pub struct Worker {
+    state: Arc<WorkerState>,
+    thread: Option<JoinHandle<()>>,
+    buffers: Vec<Arc<Vec<u8>>>,
+    serial: u64,
+}
+
+impl Worker {
+    pub fn new(host: &str) -> Self {
+        let state = Arc::new(WorkerState::default());
+        let shared = Arc::clone(&state);
+        let mut push = Push::new(host);
+        let renderer = thread::current();
+        let thread = thread::spawn(move || {
+            let mut processed = None;
+            let mut layout = None;
+            while !shared.stopping.load(Ordering::Acquire) {
+                let ready = push.poll();
+                if shared.available.swap(push.available, Ordering::Relaxed) != push.available {
+                    renderer.unpark();
+                }
+                if shared.stopping.load(Ordering::Acquire) {
+                    break;
+                }
+                // Take the latest snapshot after the potentially slow claim. Hold
+                // no queue lock while converting or diffing. HTTP only needs
+                // the converted body, so release the snapshot before posting.
+                if ready {
+                    let latest = shared.latest.lock().unwrap().clone();
+                    if let Some(frame) = latest {
+                        if layout != Some(frame.layout) {
+                            layout = Some(frame.layout);
+                            push.reset_base();
+                        }
+                        if push.prev_seq.is_none() || processed != Some(frame.serial) {
+                            let path = push.prepare_pixels(&frame.bytes, frame.bgra);
+                            let serial = frame.serial;
+                            drop(frame);
+                            if path.is_none_or(|path| push.submit(path)) {
+                                processed = Some(serial);
+                            }
+                        }
+                    }
+                }
+                let delay = if push.available && push.pending {
+                    Duration::from_millis(100)
+                } else {
+                    Duration::from_secs(1)
+                };
+                thread::park_timeout(delay);
+            }
+        });
+        Self { state, thread: Some(thread), buffers: Vec::new(), serial: 0 }
+    }
+
+    pub fn available(&self) -> bool {
+        self.state.available.load(Ordering::Relaxed)
+    }
+
+    pub fn publish(&mut self, surface: &mut Surface, layout: u64) {
+        let started = perf::start();
+        let pixmap = surface.peek_pixels().expect("raster pixels");
+        let bytes = pixmap.bytes().expect("pixels");
+        // Only the latest slot and one in-flight conversion can hold older buffers.
+        // Keep a third buffer for the producer while it replaces the latest.
+        let buffer = match self.buffers.iter_mut().find(|buf| Arc::strong_count(buf) == 1) {
+            Some(buffer) => {
+                Arc::get_mut(buffer).unwrap().copy_from_slice(bytes);
+                Arc::clone(buffer)
+            }
+            None => {
+                perf::buffer(bytes.len());
+                let buffer = Arc::new(bytes.to_vec());
+                self.buffers.push(Arc::clone(&buffer));
+                buffer
+            }
+        };
+        self.serial += 1;
+        *self.state.latest.lock().unwrap() = Some(Snapshot {
+            serial: self.serial,
+            layout,
+            bytes: buffer,
+            bgra: pixmap.info().color_type() == ColorType::BGRA8888,
+        });
+        perf::elapsed("snapshot_copy", started);
+        self.thread.as_ref().unwrap().thread().unpark();
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        self.state.stopping.store(true, Ordering::Release);
+        let thread = self.thread.take().unwrap();
+        thread.thread().unpark();
+        thread.join().expect("push thread");
+    }
+}
+
 fn fill_bgr565(bytes: &[u8], bgra: bool, out: &mut [u16]) {
     let (r, b) = if bgra { (2, 0) } else { (0, 2) };
     for (pixel, dst) in bytes.chunks_exact(4).zip(out) {
@@ -287,6 +423,129 @@ fn diff(prev: &[u16], curr: &[u16], dirty: &mut Vec<(usize, usize)>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_finishes_in_flight_claim_without_submitting() {
+        use serde_json::json;
+        use std::sync::mpsc;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", server.server_addr());
+        let (claiming, claimed) = mpsc::channel();
+        let worker = Worker::new(&host);
+        let state = Arc::clone(&worker.state);
+        let simulator = thread::spawn(move || {
+            let req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+            assert_eq!(req.url(), "/api/push/claim");
+            claiming.send(()).unwrap();
+            while !state.stopping.load(Ordering::Acquire) {
+                thread::park_timeout(Duration::from_millis(5));
+            }
+            let status = json!({
+                "session": "test", "lease": "lease", "ready": true,
+                "accepted": 0, "need_full": true,
+            });
+            req.respond(tiny_http::Response::from_string(status.to_string())).unwrap();
+            assert!(server.recv_timeout(Duration::from_millis(100)).unwrap().is_none());
+        });
+        claimed.recv_timeout(Duration::from_secs(5)).unwrap();
+        let mut worker = worker;
+        worker.publish(&mut crate::make_surface(), 0);
+        drop(worker);
+        simulator.join().unwrap();
+    }
+
+    #[test]
+    fn slow_submit_coalesces_burst_before_diff_and_exits() {
+        use serde_json::json;
+        use skia_safe::{Color, Paint, Rect};
+        use std::sync::mpsc;
+        use std::time::Instant;
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let host = format!("http://{}", server.server_addr());
+        let (blocking, blocked) = mpsc::channel();
+        let (release, released) = mpsc::channel();
+        let (pending, saw_pending) = mpsc::channel();
+        let confirmed = Arc::new(AtomicBool::new(false));
+        let can_confirm = Arc::clone(&confirmed);
+        let simulator = thread::spawn(move || {
+            let mut seq = 0;
+            let mut observed_pending = false;
+            loop {
+                let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+                let mut body = Vec::new();
+                req.as_reader().read_to_end(&mut body).unwrap();
+                let ack = can_confirm.load(Ordering::Acquire);
+                let mut queued = false;
+                match req.url() {
+                    "/api/push/claim" => {
+                        if seq == 1 && !ack && !observed_pending {
+                            pending.send(()).unwrap();
+                            observed_pending = true;
+                        }
+                    }
+                    "/api/frame" => {
+                        assert_eq!(seq, 0);
+                        assert!(body.chunks_exact(3).all(|pixel| pixel == [255, 0, 0]));
+                        assert_eq!(body.len(), WIDTH * HEIGHT * 3);
+                        blocking.send(()).unwrap();
+                        released.recv_timeout(Duration::from_secs(5)).unwrap();
+                        seq = 1;
+                        queued = true;
+                    }
+                    "/api/patch" => {
+                        assert!(observed_pending && ack);
+                        assert_eq!(seq, 1);
+                        assert_eq!(
+                            req.headers().iter().find(|h| h.field.equiv("X-CS80-Base"))
+                                .unwrap().value.as_str(),
+                            "1",
+                        );
+                        assert_eq!(body.len(), 8 + TILE_W * TILE_H * 2);
+                        assert_eq!(&body[..8], &[1, 0, 0, 0, 0, 0, 0, 0]);
+                        assert!(body[8..].chunks_exact(2).all(|px| px == [0, 0xf8]));
+                        seq = 2;
+                        queued = true;
+                    }
+                    url => panic!("unexpected request {url}"),
+                }
+                let status = json!({
+                    "session": "test", "lease": "lease", "ready": true, "accepted": seq,
+                    "completed": if ack && seq > 0 { Some(if queued { seq - 1 } else { seq }) } else { None },
+                    "pending": (queued || (seq == 1 && !ack)).then_some(seq),
+                    "need_full": seq == 0, "queued": queued,
+                });
+                req.respond(tiny_http::Response::from_string(status.to_string())).unwrap();
+                if seq == 2 && !queued {
+                    break;
+                }
+            }
+        });
+
+        let mut worker = Worker::new(&host);
+        let mut surface = crate::make_surface();
+        surface.canvas().clear(Color::RED);
+        worker.publish(&mut surface, 0);
+        blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+        for color in [Color::GREEN, Color::WHITE, Color::BLACK, Color::BLUE] {
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            surface.canvas().draw_rect(
+                Rect::from_xywh(0.0, 0.0, TILE_W as f32, TILE_H as f32),
+                &paint,
+            );
+            worker.publish(&mut surface, 0);
+        }
+        assert!(worker.buffers.len() <= 3);
+        release.send(()).unwrap();
+        saw_pending.recv_timeout(Duration::from_secs(5)).unwrap();
+        confirmed.store(true, Ordering::Release);
+        simulator.join().unwrap();
+        let stopped = Instant::now();
+        drop(worker);
+        assert!(stopped.elapsed() < Duration::from_secs(2));
+    }
 
     #[test]
     fn pixel_conversion_preserves_channel_order_and_565_quantization() {
