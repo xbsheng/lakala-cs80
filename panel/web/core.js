@@ -36,52 +36,53 @@ export async function postJson(path, obj) {
   return api(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(obj) });
 }
 
+let refreshData = () => {};
+
 export async function loadLayout() {
   const { layoutRevision, ...layout } = await api('/api/layout');
   if (!layout.pages) layout.pages = [];
   state.layout = layout;
   state.layoutRevision = layoutRevision;
-  // 先把上次落盘的数据铺进去：换面板/重开窗口立刻有内容，不用等网络
-  state.data = { ...loadDataCache(), ...state.data };
+  await refreshData();
   return state.layout;
 }
 
 // ---------------- 数据本地缓存 ----------------
-// 目的：切面板、重开窗口时先用旧数据画出来（组件自带「HH:MM 更新」小字），
-// 后台再按各组件 TTL 拉新的。只缓存能 JSON 化的数据，超大/异常的丢掉。
-const DATA_CACHE = 'cs80:data:v1';
-const DATA_CACHE_MAX = 200000; // 单个组件超过 200 KB 就不缓存
+const DATA_CACHE = 'cs80:data:v2';
+const CACHE_ENTRIES = 64;
+const CACHE_CHARS = 1_000_000;
+const ENTRY_CHARS = 200_000;
+const FETCH_TIMEOUT = 30_000;
+const RETRY = 15_000;
 
 function loadDataCache() {
   try {
-    const raw = JSON.parse(localStorage.getItem(DATA_CACHE) || '{}');
-    return raw && typeof raw === 'object' ? raw : {};
+    const raw = localStorage.getItem(DATA_CACHE) || '[]';
+    localStorage.removeItem('cs80:data:v1');
+    if (raw.length > CACHE_CHARS) return new Map();
+    return new Map(JSON.parse(raw).slice(-CACHE_ENTRIES)
+      .filter(([path, value]) => typeof path === 'string' && hasStamp(value))
+      .map(([path, value]) => [path, { value, completed: -Infinity, failed: false }]));
   } catch (e) {
-    return {};
+    return new Map();
   }
 }
 
-let cacheTimer = null;
-function saveDataCache() {
-  clearTimeout(cacheTimer);
-  cacheTimer = setTimeout(() => {
-    try {
-      const live = new Set();
-      for (const p of pages()) {
-        if (p.type === 'custom') live.add(p.id);
-        for (const w of p.widgets || []) live.add(w.id);
-      }
-      const out = {};
-      for (const [id, d] of Object.entries(state.data)) {
-        if (!live.has(id) || !d || typeof d !== 'object') continue;
-        const text = JSON.stringify(d);
-        if (text && text.length <= DATA_CACHE_MAX) out[id] = JSON.parse(text);
-      }
-      localStorage.setItem(DATA_CACHE, JSON.stringify(out));
-    } catch (e) {
-      /* 配额满了就当没缓存，不影响显示 */
+function saveDataCache(cache) {
+  try {
+    const out = [];
+    let size = 2;
+    for (const [path, { value }] of [...cache].reverse()) {
+      if (!hasStamp(value)) continue;
+      const text = JSON.stringify([path, value]);
+      if (text.length > ENTRY_CHARS || size + text.length + 1 > CACHE_CHARS) continue;
+      size += text.length + 1;
+      out.push(text);
     }
-  }, 800);
+    localStorage.setItem(DATA_CACHE, '[' + out.reverse().join(',') + ']');
+  } catch (e) {
+    /* 配额满了就当没缓存，不影响显示 */
+  }
 }
 
 export async function saveLayout() {
@@ -143,83 +144,122 @@ export function touchWidget(w) {
   for (const [k, v] of Object.entries(def.config || {})) if (w.config[k] === undefined) w.config[k] = v;
 }
 
-/** 给数据打上「何时取到的」/「这份是旧的」标记：拉失败时组件靠它显示小字，而不是把数据清空 */
-function stamped(data) {
-  if (!data || typeof data !== 'object' || Array.isArray(data)) return data;
-  return { ...data, fetchedAt: data.fetchedAt || Date.now(), stale: data.stale === true };
+function hasStamp(value) {
+  return Number.isFinite(value?.fetchedAt);
 }
 
-/** 拉取失败：保留上次的数据，只标 stale；一条都没拿到过才给 error 占位 */
-function keepLast(key, err) {
-  const prev = state.data[key];
-  return prev && prev.fetchedAt ? { ...prev, stale: true } : { error: String(err), stale: true };
+function requestPath(need, config) {
+  const query = new URLSearchParams(need.query?.(config) || {});
+  query.sort();
+  const params = query.toString();
+  return '/api/data/' + need.kind + (params ? '?' + params : '');
 }
 
-/** 数据调度：每个组件按自己的 needs.ttl 拉数据，只通知变化过的组件 */
+function isExternal(path) {
+  return /^\/api\/data\/(portfolio|news|weather|stock|minute|crypto|github|kline|holiday)(\?|$)/.test(path);
+}
+
+/** 活动页共用按请求键缓存的数据，取数在后台完成。 */
 export function startDataLoop(onChange) {
-  const last = {};
-  async function tick() {
-    // 自定义页面：模块自己声明 needs，用页面 id 作为数据 key
-    for (const page of pages()) {
-      if (page.type !== 'custom') continue;
-      const mod = await loadPageModule(page);
-      const need = mod && mod.needs;
-      if (!need) continue;
-      const ttl = typeof need.ttl === 'function' ? need.ttl(page.config || {}, state.data[page.id]) : (need.ttl || 60000);
-      const key = 'page:' + page.id;
-      if (last[key] && Date.now() - last[key] < ttl) continue;
-      // needs.when 说不刷（如休盘）且有旧数据 → 不拉，屏上继续显示上次的
-      if (need.when && !need.when(page.config || {}) && (state.data[page.id] || {}).fetchedAt) continue;
-      last[key] = Date.now();
-      const q = need.query ? need.query(page.config || {}) : {};
-      const qs = new URLSearchParams(q).toString();
-      try {
-        const data = stamped(await api(`/api/data/${need.kind}${qs ? '?' + qs : ''}`));
-        if (JSON.stringify(data) !== JSON.stringify(state.data[page.id])) {
-          state.data[page.id] = data;
-          saveDataCache();
-          onChange(page);
-        }
-      } catch (e) {
-        state.data[page.id] = keepLast(page.id, e);
-        saveDataCache();
-        last[key] = Date.now() - ttl + 15000;
-        onChange(page);
-      }
+  const cache = loadDataCache();
+  const running = new Map();
+  let cacheTimer = null;
+  let ticking = false;
+
+  async function fetchData(path) {
+    const controller = new AbortController();
+    const work = { controller, abandoned: false, external: isExternal(path) };
+    running.set(path, work);
+    const timer = setTimeout(() => controller.abort(), FETCH_TIMEOUT);
+    let value;
+    try {
+      value = await api(path, { signal: controller.signal });
+    } catch (err) {
+      value = { error: String(err), stale: true };
+    } finally {
+      clearTimeout(timer);
+      running.delete(path);
     }
-    const page = gridPage();
-    const widgets = page ? page.widgets : [];
-    for (const w of widgets) {
-      const def = WIDGETS[w.type];
-      if (!def || !def.needs) continue;
-      const ttl = typeof def.needs.ttl === 'function' ? def.needs.ttl(w.config || {}, state.data[w.id]) : (def.needs.ttl || 60000);
-      const due = ttl === 0 || !last[w.id] || Date.now() - last[w.id] > ttl;
-      if (!due) continue;
-      // 休盘/不需要刷新时保持旧数据：有数据就不再拉，等下次该拉的时候自然接上
-      if (def.needs.when && !def.needs.when(w.config || {}) && (state.data[w.id] || {}).fetchedAt) continue;
-      last[w.id] = Date.now();
-      const q = def.needs.query ? def.needs.query(w.config || {}) : {};
-      const qs = new URLSearchParams(q).toString();
-      try {
-        const data = stamped(await api(`/api/data/${def.needs.kind}${qs ? '?' + qs : ''}`));
-        const changed = JSON.stringify(data) !== JSON.stringify(state.data[w.id]);
-        state.data[w.id] = data;
-        saveDataCache();
-        if (changed) onChange(w);
-      } catch (e) {
-        state.data[w.id] = keepLast(w.id, e);
-        saveDataCache();
-        last[w.id] = Date.now() - ttl + 15000; // 失败别等满 TTL，15 秒后重试
-        onChange(w);
-      }
+    if (work.abandoned) return;
+
+    const failed = value?.stale === true;
+    if (failed && !hasStamp(value) && hasStamp(cache.get(path)?.value)) {
+      value = { ...cache.get(path).value, stale: true };
+    } else if (!failed && value && typeof value === 'object' && !Array.isArray(value)) {
+      value = { ...value, fetchedAt: value.fetchedAt ?? Date.now(), stale: false };
+    }
+    cache.delete(path);
+    cache.set(path, { value, completed: Date.now(), failed });
+    if (cache.size > CACHE_ENTRIES) cache.delete(cache.keys().next().value);
+    if (cacheTimer === null) {
+      cacheTimer = setTimeout(() => {
+        cacheTimer = null;
+        saveDataCache(cache);
+      }, 800);
     }
   }
+
+  async function tick() {
+    if (ticking) return;
+    ticking = true;
+    try {
+      const page = activePage();
+      let targets = [];
+      if (page?.type === 'grid') {
+        targets = (page.widgets || []).map((w) => [w, WIDGETS[w.type]?.needs]);
+      } else if (page?.type === 'custom') {
+        const key = page.module;
+        const mod = await loadPageModule(page);
+        if (page !== activePage() || key !== page.module) return;
+        targets = [[page, mod?.needs]];
+      }
+
+      const previous = state.data;
+      const data = Object.create(null);
+      const paths = new Set();
+      const due = new Map();
+      const changed = [];
+      const now = Date.now();
+      for (const [target, need] of targets) {
+        if (!need) continue;
+        const config = target.config || {};
+        const path = requestPath(need, config);
+        const entry = cache.get(path);
+        const value = entry?.value;
+        paths.add(path);
+        if (value !== undefined) data[target.id] = value;
+        if (value !== previous[target.id]) changed.push(target);
+        if (need.when && !need.when(config) && hasStamp(value)) continue;
+        const ttl = typeof need.ttl === 'function' ? need.ttl(config, value) : (need.ttl ?? 60000);
+        const completed = entry?.completed ?? -Infinity;
+        if (now - completed >= (entry?.failed ? RETRY : ttl)) due.set(path, completed);
+      }
+
+      state.data = data;
+      for (const target of changed) onChange(target);
+      const slots = { external: 1, local: 2 };
+      for (const [path, work] of running) {
+        slots[work.external ? 'external' : 'local']--;
+        if (!paths.has(path) && !work.abandoned) {
+          work.abandoned = true;
+          work.controller.abort();
+        }
+      }
+      // 从未取过和最早取过的键优先，短 TTL 的组件不会把其他组件饿死。
+      for (const [path] of [...due].sort((a, b) => a[1] - b[1])) {
+        const lane = isExternal(path) ? 'external' : 'local';
+        if (slots[lane] <= 0 || running.has(path)) continue;
+        slots[lane]--;
+        void fetchData(path);
+      }
+    } finally {
+      ticking = false;
+    }
+  }
+  refreshData = tick;
   tick();
   setInterval(tick, 500);
-  return {
-    invalidate: (id) => delete last[id],
-    invalidatePage: (id) => delete last['page:' + id],
-  };
+  return { invalidate: tick, invalidatePage: tick };
 }
 
 /** 设备镜像状态轮询；session 变化（sidecar 重连）时回调，用于整帧重推 */
