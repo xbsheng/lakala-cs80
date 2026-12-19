@@ -673,6 +673,7 @@ class Device:
     SOURCE_TTL = 6.0
 
     def __init__(self, no_device=False):
+        self.no_device = no_device
         self.lock = threading.Lock()
         self.session = 0
         self._host_id = uuid.uuid4().hex
@@ -3453,6 +3454,7 @@ def usb_link_info():
 
 class Handler(BaseHTTPRequestHandler):
     device = None
+    preview_port = 8788
     protocol_version = "HTTP/1.1"
 
     def log_message(self, fmt, *args):
@@ -3486,7 +3488,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/status":
             return self._send(200, dict(self.device.status, session=self.device.session, layout=load_layout(),
                                        sidecar=self.device.last, build=web_build(),
-                                       screen=dict(SCREEN_STATE), usb=usb_link_info(),
+                                       screen=dict(SCREEN_STATE), usb=None if self.device.no_device else usb_link_info(),
                                        beat_age=(round(time.time() - BEAT["at"], 1) if BEAT["at"] else None),
                                        logs={"sidecar": SIDECAR_LOG, "web": WEB_LOG}))
         if path == "/api/health":
@@ -3495,6 +3497,8 @@ class Handler(BaseHTTPRequestHandler):
                 "beat_age": round(now - BEAT["at"], 1) if BEAT["at"] else None,
                 "push_age": round(now - PUSH["at"], 1) if PUSH["at"] else None,
                 "device": self.device.status.get("device"),
+                "no_device": self.device.no_device,
+                "pid": os.getpid(),
             })
         if path == "/api/data/weather":
             city = (qs.get("city") or ["北京"])[0]
@@ -3583,6 +3587,9 @@ class Handler(BaseHTTPRequestHandler):
                 if sys.platform.startswith("linux"):
                     # 无桌面主机：默认页面只做编辑器，推帧交给后台 kiosk（?kiosk=1）
                     text = text.replace("</head>", "<script>window.__CS80_HEADLESS__=true;</script></head>", 1)
+                if self.device.no_device or self.preview_port != 8788:
+                    config = json.dumps({"noDevice": self.device.no_device, "previewPort": self.preview_port})
+                    text = text.replace("</head>", f"<script>window.__CS80_LOCAL__={config};</script></head>", 1)
             else:
                 text = re.sub(r"(from\s*['\"]\./[^'\"]+?)(['\"])", r"\1?v=" + v + r"\2", text)
             body = text.encode()
@@ -3627,6 +3634,8 @@ class Handler(BaseHTTPRequestHandler):
                 cfg["autoLock"] = bool(body["autoLock"])
             action = body.get("action")
             if action == "play" and SAVER:
+                if self.device.no_device:
+                    return self._send(409, dict(cfg, ok=False, error="设备模式未启用"))
                 ok = SAVER.start(cfg["file"])
                 return self._send(200 if ok else 500, dict(cfg, ok=ok, error=SAVER.error))
             if action == "stop" and SAVER:
@@ -3794,6 +3803,8 @@ def main():
     ap.add_argument("--host", default=os.environ.get("CS80_HOST", "127.0.0.1"),
                     help="监听地址；局域网访问用 0.0.0.0（无鉴权，注意网络环境）")
     ap.add_argument("--port", type=int, default=8787)
+    ap.add_argument("--preview-port", type=int, default=8788,
+                    help="编辑器请求 Rust 预览的端口")
     ap.add_argument("--no-device", action="store_true", help="只跑编辑器，不连屏（设计布局用）")
     ap.add_argument("--com", help="Windows：指定设备数据串口，如 COM15")
     args = ap.parse_args()
@@ -3812,16 +3823,19 @@ def main():
         _linux_cpu_percent()
         time.sleep(0.12)
         _linux_cpu_percent()
-    threading.Thread(target=_screen_watch, daemon=True).start()
+    srv = ThreadingHTTPServer((args.host, args.port), Handler)
     device = Device(no_device=args.no_device)
     Handler.device = device
-    threading.Thread(target=_night_watch, args=(device,), daemon=True).start()
+    Handler.preview_port = args.preview_port
     global SAVER
     SAVER = Saver(device)
-    srv = ThreadingHTTPServer((args.host, args.port), Handler)
+    if not args.no_device:
+        threading.Thread(target=_screen_watch, daemon=True).start()
+        threading.Thread(target=_night_watch, args=(device,), daemon=True).start()
     print("CS80 面板编辑器: http://%s:%d  (layout: %s)" % (args.host, args.port, LAYOUT))
     try:
-        srv.serve_forever()
+        with srv:
+            srv.serve_forever()
     except KeyboardInterrupt:
         pass
 

@@ -359,6 +359,8 @@ def main():
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "panel"], cwd=ROOT, check=True)
     subprocess.run(["node", "--test", *sorted((ROOT / "panel").glob("test_*.mjs"))], cwd=ROOT, check=True)
     subprocess.run([sys.executable, TESTS / "preview_http.py", binary], cwd=ROOT, check=True)
+    if sys.platform in ("darwin", "linux"):
+        subprocess.run([sys.executable, TESTS / "launch_cli.py", binary], cwd=ROOT, check=True)
     check_snapshot_flags(binary, args.font.resolve())
     screenshots(binary, args.font.resolve(), args.out.resolve())
 

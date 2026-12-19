@@ -143,11 +143,9 @@ fn main() -> Result<()> {
 
     let preview = if preview_port > 0 {
         let addr = format!("{preview_bind}:{preview_port}");
-        let p = preview::start(&addr, push_enabled, &layout);
-        if p.is_some() {
-            println!("preview: http://{addr}/preview.png");
-        }
-        p
+        let state = preview::start(&addr, push_enabled, &layout)?;
+        println!("preview: http://{addr}/preview.png");
+        Some(state)
     } else {
         None
     };
