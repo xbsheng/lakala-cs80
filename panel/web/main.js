@@ -4,30 +4,30 @@ import { Pusher } from './pusher.js';
 import { applyZoom, deleteCurrentPage, initEditor, renderAll, renderTile, reloadLayout, tiles, toast } from './editor.js';
 
 const el = (sel) => document.querySelector(sel);
-const pusher = new Pusher();
 const QS = new URLSearchParams(location.search);
 const KIOSK = QS.has("kiosk");
 const EDIT_ONLY = !!window.__CS80_HEADLESS__ && !KIOSK;
-if (EDIT_ONLY) pusher.paused = true;  // 无桌面主机：浏览器只编辑，推帧交给后台 kiosk
+const pusher = new Pusher({ editOnly: EDIT_ONLY });
 
-// 如果本机 Rust renderer 的 preview server 在跑，设备由它推；浏览器不要和它抢 USB。
-if (!EDIT_ONLY) {
-  const previewBase = `${location.protocol}//${location.hostname}:8788`;
-  fetch(`${previewBase}/health`, { cache: 'no-store' })
-    .then((r) => r.json())
-    .then((j) => {
-      if (!j || !j.ok) return;
-      pusher.paused = true;
-      const b = el('#btn-pause');
-      if (b) {
-        b.disabled = true;
-        b.classList.add('primary');
-        b.textContent = 'Rust 推屏中';
-        b.title = '设备由 Rust renderer 推送；这里只编辑布局';
-      }
-      toast('Rust renderer 正在推屏，编辑器已暂停推送');
-    })
-    .catch(() => {});
+function paintPushSource() {
+  const btn = el('#btn-pause');
+  const label = EDIT_ONLY ? '后台推送中'
+    : pusher.source === 'rust' ? 'Rust 推屏中'
+    : pusher.saverActive || pusher.source === 'saver' ? '屏保播放中'
+    : !pusher.lease && pusher.source === 'browser' ? '另一窗口推屏中'
+    : '';
+  btn.disabled = Boolean(label);
+  btn.classList.toggle('primary', Boolean(label) || pusher.userPaused);
+  btn.textContent = label || (pusher.userPaused ? '继续推送' : '暂停推送');
+}
+
+function setSaverActive(playing) {
+  if (saver.active === playing) return;
+  saver.active = playing;
+  pusher.saverActive = playing;
+  if (!playing) pusher.markFull();
+  paintPushSource();
+  renderSaverUI();
 }
 
 function paintStats(st) {
@@ -44,7 +44,7 @@ function paintStats(st) {
     return;
   }
   const what = st.kind === 'full' ? '整帧' : st.kind === 'patch' ? `${st.tiles} tile` : '无变化';
-  pill.textContent = `推送 ${what} · ${st.ms}ms`;
+  pill.textContent = `入队 ${what} · ${st.ms}ms`;
   pill.className = 'pill mono';
 }
 
@@ -129,6 +129,7 @@ function paintDevice(st) {
 
 async function boot() {
   pusher.onStats = paintStats;
+  pusher.onSource = paintPushSource;
 
   const dataLoop = startDataLoop((w) => renderTile(w));
   await initEditor({
@@ -162,33 +163,33 @@ async function boot() {
       toast('亮度设置失败：' + e.message, 'warn');
     }
   });
-  let paused = false;
   el('#btn-pause').onclick = () => {
-    paused = !paused;
-    pusher.paused = paused;
-    el('#btn-pause').classList.toggle('primary', paused);
-    el('#btn-pause').textContent = paused ? '继续推送' : '暂停推送';
-    if (!paused) {
+    pusher.userPaused = !pusher.userPaused;
+    paintPushSource();
+    if (!pusher.userPaused) {
       pusher.markFull();
       lastFullPush = Date.now();
     }
-    toast(paused ? '已暂停推帧（屏上定格）' : '已恢复推送');
+    toast(pusher.userPaused ? '已暂停推帧（屏上定格）' : '已恢复推送');
   };
-  if (EDIT_ONLY) {
-    const b = el('#btn-pause');
-    b.disabled = true;
-    b.textContent = '后台推送中';
-    b.classList.add('primary');
-    b.title = '屏幕由本机 kiosk 服务持续推送；这里只编辑布局';
-  }
+  paintPushSource();
   // 纯色自检：整屏刷一种颜色，用来看屏自身的闪（背光 PWM / 面板 / 固件重绘）
   // 先把推送暂停，否则下一次 tick 会立刻把纯色盖回去
   for (const btn of document.querySelectorAll('#diag-colors button')) {
     btn.onclick = async () => {
       const color = btn.dataset.color;
-      if (!pusher.paused) el('#btn-pause').click();
+      if (!pusher.lease || pusher.saverActive) {
+        toast('当前窗口未持有推屏权限', 'warn');
+        return;
+      }
+      if (!pusher.userPaused) el('#btn-pause').click();
       try {
-        await postJson('/api/device/pattern', { color });
+        const res = await api('/api/device/pattern', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...pusher.frameHeaders() },
+          body: JSON.stringify({ color }),
+        });
+        if (!res.queued) throw new Error(res.reason);
         pusher.markFull();
         toast(`屏上已刷纯色：${btn.textContent}（看完点「继续推送」恢复画面）`);
       } catch (e) {
@@ -321,7 +322,6 @@ async function boot() {
   // 渲染 + 推送：时钟秒级；屏保时提速到 ~11fps
   const tick = () => {
     if (!saver.active) renderAll();
-    if (pusher.interacting) return; // 拖动中不推帧（见 editor.js）
     // 周期整帧只是兜底：patch 链有 base/target 哈希校验，出错会 markFull；
     // 整帧会触发固件重绘/可能的 LZ4 坑，拉长到 60 分钟，减少屏上「等待连接」的次数。
     if (Date.now() - lastFullPush > 3600000 && !saver.active) {
@@ -399,19 +399,14 @@ async function startScreensaver() {
     toast('屏保启动失败：' + (res.error || '未知错误'), 'warn');
     return;
   }
-  saver.active = true;
-  pusher.paused = true; // 屏保由 host 直接推帧，浏览器别再抢
-  renderSaverUI();
+  setSaverActive(true);
   toast('屏保已开始');
 }
 
 async function stopScreensaver() {
   if (!saver.active) return;
   await postJson('/api/screensaver', { action: 'stop' });
-  saver.active = false;
-  pusher.paused = false;
-  pusher.markFull();
-  renderSaverUI();
+  setSaverActive(false);
 }
 
 function renderSaverUI() {
@@ -425,11 +420,12 @@ function renderSaverUI() {
   sel.value = saver.file;
   sel.onchange = async () => {
     saver.file = sel.value;
-    if (saver.active) {
-      stopScreensaver();
-      startScreensaver();
-    }
+    const playing = saver.active;
     await postJson('/api/screensaver', { file: saver.file });
+    if (playing) {
+      await stopScreensaver();
+      await startScreensaver();
+    }
   };
   btn.textContent = saver.active ? '退出屏保' : '屏保';
   btn.classList.toggle('primary', saver.active);
@@ -456,12 +452,7 @@ async function initScreensaver() {
       }
       saver.autoLock = st.autoLock !== false;
       const playing = !!(st.saver && st.saver.playing);
-      if (playing !== saver.active) {
-        saver.active = playing;
-        pusher.paused = playing;      // 屏保期间浏览器不推帧
-        if (!playing) pusher.markFull();
-        renderSaverUI();
-      }
+      setSaverActive(playing);
     } catch (e) {
       /* host 抖动忽略 */
     }

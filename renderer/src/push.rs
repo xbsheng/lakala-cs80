@@ -13,6 +13,8 @@ pub struct Push {
     prev: Option<Vec<u16>>,
     prev_seq: Option<u64>,
     session: String,
+    client_id: String,
+    lease: String,
     /// 连续失败次数 / 下次重试时间：没接屏时别每帧都转 3 MB 整帧 + 刷日志。
     fail_streak: u32,
     retry_at: Option<std::time::Instant>,
@@ -30,6 +32,7 @@ struct FrameStatus {
     completed: Option<u64>,
     need_full: bool,
     queued: Option<bool>,
+    lease: Option<String>,
 }
 
 impl Push {
@@ -37,12 +40,18 @@ impl Push {
         let agent = ureq::AgentBuilder::new()
             .timeout(std::time::Duration::from_secs(3))
             .build();
+        let started = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
         Self {
             host: host.into().trim_end_matches('/').to_string(),
             agent,
             prev: None,
             prev_seq: None,
             session: String::new(),
+            client_id: format!("{}-{started}", std::process::id()),
+            lease: String::new(),
             fail_streak: 0,
             retry_at: None,
             scratch: Vec::new(),
@@ -62,8 +71,30 @@ impl Push {
         self.retry_at = None;
     }
 
-    fn status(&self) -> Result<FrameStatus> {
-        Ok(self.agent.get(&format!("{}/api/push/status", self.host)).call()?.into_json()?)
+    fn claim(&self) -> Result<FrameStatus> {
+        Ok(self.agent
+            .post(&format!("{}/api/push/claim", self.host))
+            .set("X-CS80-Source", "rust")
+            .set("X-CS80-Client", &self.client_id)
+            .send_bytes(&[])?
+            .into_json()?)
+    }
+
+    pub fn push_once(&mut self, surface: &mut Surface) -> bool {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            self.push(surface);
+            if let Some(seq) = self.prev_seq {
+                let status = self.agent.get(&format!("{}/api/push/status", self.host)).call()
+                    .ok().and_then(|response| response.into_json::<FrameStatus>().ok());
+                if status.is_some_and(|s| s.ready && !s.need_full &&
+                    s.session == self.session && s.completed == Some(seq)) {
+                    return true;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        false
     }
 
     /// The host assigns a sequence on enqueue. It can serve as a delta base
@@ -72,26 +103,27 @@ impl Push {
         if self.backing_off() {
             return false;
         }
-        let status = match self.status() {
+        let status = match self.claim() {
             Ok(status) => status,
             Err(e) => {
                 self.fail(e, "status");
                 return false;
             }
         };
-        if !status.ready {
-            self.note_fail("push: 设备离线".into());
-            return false;
-        }
         self.ok_reset();
-        if status.pending.is_some() {
+        let Some(lease) = status.lease else {
+            return false;
+        };
+        if !status.ready || status.pending.is_some() {
             return false;
         }
-        if self.session != status.session || status.need_full || status.completed != self.prev_seq {
+        if self.lease != lease || self.session != status.session || status.need_full ||
+            status.completed != self.prev_seq {
             self.prev = None;
             self.prev_seq = None;
         }
         self.session = status.session;
+        self.lease = lease;
 
         let mut curr = std::mem::take(&mut self.scratch);
         curr.resize(WIDTH * HEIGHT, 0);
@@ -172,7 +204,8 @@ impl Push {
     fn post(&self, path: &str, body: &[u8]) -> Result<Option<u64>> {
         let mut req = self.agent.post(&format!("{}{path}", self.host))
             .set("Content-Type", "application/octet-stream")
-            .set("X-CS80-Session", &self.session);
+            .set("X-CS80-Session", &self.session)
+            .set("X-CS80-Lease", &self.lease);
         if let Some(base) = self.prev_seq {
             req = req.set("X-CS80-Base", &base.to_string());
         }
@@ -261,4 +294,121 @@ mod tests {
         curr[5 * TILE_H * WIDTH + 5 * TILE_W] = 1;
         assert_eq!(diff(&prev, &curr), vec![(0, 0), (5, 5)]);
     }
+
+    #[test]
+    fn static_reconnect_and_partial_patch_recover_to_latest_bgr565() {
+        use serde_json::{json, Value};
+        use skia_safe::{Color, Paint, Rect};
+        use std::time::{Duration, Instant};
+
+        let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+        let mut pusher = Push::new(format!("http://{}", server.server_addr()));
+        let status = |session, accepted, pending: Option<u64>, completed: Option<u64>, need_full| {
+            json!({"session": session, "ready": true, "lease": "lease", "accepted": accepted,
+                   "pending": pending, "completed": completed, "need_full": need_full})
+        };
+        let enqueue = |session, seq| json!({
+            "session": session, "ready": true, "accepted": seq, "pending": seq,
+            "completed": null, "need_full": false, "queued": true
+        });
+        let steps: [(&str, Value); 14] = [
+            ("claim", status("a", 0, None, None, true)),
+            ("frame", enqueue("a", 1)),
+            ("claim", status("a", 1, Some(1), None, true)),
+            ("claim", status("a", 1, None, Some(1), false)),
+            ("claim", status("b", 1, None, None, true)),
+            ("frame", enqueue("b", 2)),
+            ("claim", status("b", 2, None, Some(2), false)),
+            ("claim", status("b", 2, None, Some(2), false)),
+            ("patch", enqueue("b", 3)),
+            ("claim", status("b", 3, None, Some(2), true)),
+            ("frame", enqueue("b", 4)),
+            ("claim", status("b", 4, None, Some(4), false)),
+            ("patch", enqueue("b", 5)),
+            ("claim", status("b", 5, None, Some(5), false)),
+        ];
+        let simulator = std::thread::spawn(move || {
+            let mut pixels = vec![0u16; WIDTH * HEIGHT];
+            for (path, response) in steps {
+                let mut req = server.recv_timeout(Duration::from_secs(3)).unwrap().unwrap();
+                let endpoint = if path == "claim" {
+                    "/api/push/claim".to_owned()
+                } else {
+                    format!("/api/{path}")
+                };
+                assert_eq!(req.url(), endpoint);
+                if path != "claim" {
+                    let header = |name: &str| req.headers().iter()
+                        .find(|item| item.field.as_str().as_str() == name)
+                        .map(|item| item.value.as_str());
+                    assert_eq!(header("X-CS80-Lease"), Some("lease"));
+                    assert_eq!(header("X-CS80-Session"), response["session"].as_str());
+                    if path == "patch" {
+                        let base = if response["accepted"] == 3 { "2" } else { "4" };
+                        assert_eq!(header("X-CS80-Base"), Some(base));
+                    }
+                    let mut body = Vec::new();
+                    req.as_reader().read_to_end(&mut body).unwrap();
+                    if path == "frame" {
+                        assert_eq!(body.len(), WIDTH * HEIGHT * 3);
+                        for (dst, rgb) in pixels.iter_mut().zip(body.chunks_exact(3)) {
+                            *dst = ((rgb[2] as u16 & 248) << 8) |
+                                ((rgb[1] as u16 & 252) << 3) | (rgb[0] as u16 >> 3);
+                        }
+                    } else {
+                        let lost_tile = response["accepted"] == 3;
+                        assert_eq!(body[0], if lost_tile { 2 } else { 1 });
+                        for tile in body[4..].chunks_exact(4 + TILE_W * TILE_H * 2).take(1) {
+                            let x = u16::from_le_bytes([tile[0], tile[1]]) as usize;
+                            let y = u16::from_le_bytes([tile[2], tile[3]]) as usize;
+                            for (i, color) in tile[4..].chunks_exact(2).enumerate() {
+                                pixels[(y + i / TILE_W) * WIDTH + x + i % TILE_W] =
+                                    u16::from_le_bytes([color[0], color[1]]);
+                            }
+                        }
+                    }
+                }
+                req.respond(tiny_http::Response::from_string(response.to_string())).unwrap();
+            }
+            pixels
+        });
+
+        let mut surface = skia_safe::surfaces::raster_n32_premul((WIDTH as i32, HEIGHT as i32)).unwrap();
+        surface.canvas().clear(Color::RED);
+        assert!(pusher.push(&mut surface));
+        assert!(!pusher.push(&mut surface)); // HTTP queued; ACK still pending.
+        assert!(pusher.push(&mut surface));
+        let reconnected = Instant::now();
+        assert!(pusher.push(&mut surface)); // Identical pixels in a new USB session.
+        assert!(pusher.push(&mut surface)); // ACK of the static recovery frame.
+        let reconnect_ms = reconnected.elapsed().as_millis();
+
+        let draw = |surface: &mut Surface, tile: usize, color| {
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            surface.canvas().draw_rect(
+                Rect::from_xywh((tile * TILE_W) as f32, 0.0, TILE_W as f32, TILE_H as f32),
+                &paint,
+            );
+        };
+        draw(&mut surface, 0, Color::GREEN);
+        draw(&mut surface, 1, Color::BLUE);
+        assert!(pusher.push(&mut surface)); // Simulated device drops the second tile.
+        let rejected = Instant::now();
+        draw(&mut surface, 2, Color::WHITE);
+        assert!(pusher.push(&mut surface)); // Needs the latest full frame, including all three tiles.
+        draw(&mut surface, 3, Color::BLACK);
+        assert!(pusher.push(&mut surface)); // Partial updates resume once recovery is confirmed.
+        let reject_ms = rejected.elapsed().as_millis();
+        assert!(pusher.push(&mut surface));
+        let mut expected = vec![0x001f; WIDTH * HEIGHT];
+        for row in expected.chunks_exact_mut(WIDTH).take(TILE_H) {
+            for (tile, color) in [0x07e0, 0xf800, 0xffff, 0x0000].into_iter().enumerate() {
+                row[tile * TILE_W..(tile + 1) * TILE_W].fill(color);
+            }
+        }
+        assert!(simulator.join().unwrap() == expected);
+        println!("simulated recovery: static reconnect {reconnect_ms} ms, dropped tile/rejection {reject_ms} ms");
+    }
+
 }

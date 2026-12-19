@@ -30,6 +30,7 @@ import urllib.parse
 import urllib.request
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -205,10 +206,7 @@ def _screen_watch():
         SCREEN_STATE.update(locked=locked, asleep=display_asleep(), at=time.time())
         if SAVER:
             cfg = load_saver_cfg()
-            if locked and cfg.get("autoLock", True) and not SAVER.playing and cfg.get("file"):
-                SAVER.start(cfg["file"], by_lock=True)
-            elif not locked and SAVER.playing and SAVER.by_lock:
-                SAVER.stop()  # 只停「锁屏自动起的」，手动播的不动
+            SAVER.sync_lock_state(locked, cfg)
         time.sleep(2)
 
 
@@ -227,7 +225,8 @@ class Saver:
         self.file = ""
         self.frames = 0
         self.error = ""
-        self.lock = threading.Lock()
+        self.lock = threading.RLock()
+        self.token = None
         self.last_at = 0.0
         self.by_lock = False  # 是锁屏自动起的还是手动起的
 
@@ -242,7 +241,18 @@ class Saver:
                 return p
         return ""
 
+    def sync_lock_state(self, locked, cfg):
+        with self.lock:
+            if locked and cfg.get("autoLock", True) and not self.playing and cfg.get("file"):
+                self.start(cfg["file"], by_lock=True)
+            elif not locked and self.playing and self.by_lock:
+                self.stop()
+
     def start(self, name, fps=12, by_lock=False):
+        with self.lock:
+            return self._start(name, fps, by_lock)
+
+    def _start(self, name, fps, by_lock):
         path = self._path(name)
         if not path:
             self.error = "找不到视频：%s" % name
@@ -265,51 +275,67 @@ class Saver:
         self.frames = 0
         self.error = ""
         self.by_lock = by_lock
-        self.thread = threading.Thread(target=self._pump, args=(self.proc,), daemon=True)
+        self.token = self.device.start_saver()
+        self.thread = threading.Thread(target=self._pump, args=(self.proc, self.token), daemon=True)
         self.thread.start()
         return True
 
-    def _pump(self, proc):
+    def _pump(self, proc, token):
         frame = 2048000
 
         def read_exact(n):
             chunks = []
             got = 0
             while got < n:
-                chunk = proc.stdout.read(n - got)  # 管道 read 可能只给一部分，必须凑满
+                chunk = proc.stdout.read(n - got)
                 if not chunk:
                     return None
                 chunks.append(chunk)
                 got += len(chunk)
             return b"".join(chunks)
 
-        while proc.poll() is None:
-            buf = read_exact(frame)
-            if buf is None:
-                break
-            if not self.device.submit_frame(b"\x04" + buf)["queued"]:
-                time.sleep(0.2)  # 设备没连上就慢一点，别空转
-                continue
-            self.frames += 1
-            self.last_at = time.time()
-        rc = proc.poll()
-        if rc not in (0, None, -9) and not self.error:
-            self.error = "ffmpeg 退出码 %s" % rc
         try:
+            while proc.poll() is None:
+                buf = read_exact(frame)
+                if buf is None:
+                    break
+                result = self.device.submit_frame(b"\x04" + buf, saver_token=token)
+                if result["reason"] == "source":
+                    break
+                if not result["queued"]:
+                    time.sleep(0.02 if result["ready"] else 0.2)
+                    continue
+                with self.lock:
+                    if self.proc is not proc:
+                        break
+                    self.frames += 1
+                    self.last_at = time.time()
+        finally:
             proc.stdout.close()
-        except Exception:
-            pass
+            with self.lock:
+                if self.proc is proc:
+                    rc = proc.poll()
+                    if rc not in (0, None, -9) and not self.error:
+                        self.error = "ffmpeg 退出码 %s" % rc
+                    self._stop()
 
-    def stop(self):
-        self.error = ""  # 主动停止不算错误
+    def _stop(self):
         proc, self.proc = self.proc, None
+        token, self.token = self.token, None
+        if token:
+            self.device.stop_saver(token)
         if proc and proc.poll() is None:
             proc.kill()
             try:
                 proc.wait(timeout=2)
-            except Exception:
+            except subprocess.TimeoutExpired:
                 pass
         self.file = ""
+
+    def stop(self):
+        with self.lock:
+            self.error = ""
+            self._stop()
 
     def status(self):
         return {
@@ -625,8 +651,19 @@ def xxh32(data, seed=0):
     return (h ^ (h >> 16)) & 0xFFFFFFFF
 
 
+@dataclass
+class PendingFrame:
+    seq: int
+    kind: str
+    epoch: int
+    started: bool = False
+
+
 class Device:
     """独占 USB 的 sidecar 进程 + 自愈：进程死了/链路死了都自动重启并重新枚举设备。"""
+
+    # Active producers refresh this lease on their render tick.
+    SOURCE_TTL = 6.0
 
     def __init__(self, no_device=False):
         self.lock = threading.Lock()
@@ -641,7 +678,7 @@ class Device:
         self.night_active = False    # 夜间调光是否生效
         self.night_value = None      # 当前生效的夜间亮度
         self.night_override = None   # 夜间窗口内用户手动改的亮度
-        self.bright_pref = load_config().get("brightness")  # 用户偏好（持久化到 ~/.cs80_panel/config.json）
+        self.bright_pref = None if no_device else load_config().get("brightness")  # 用户偏好（持久化到 ~/.cs80_panel/config.json）
         self.bright_expect = None    # 我们刚发出去、还没确认的值
         self.need_restore = False    # 刚(重)连上：第一条 state 用来“恢复偏好”，不拿来学习
         self.spawned_at = 0.0  # 本次 sidecar 启动时间，用来判断「刚起来就死」
@@ -660,6 +697,11 @@ class Device:
         self._failed_frame = None
         self._pending_frame = None
         self._need_full = True
+        self._source = None
+        self._source_id = None
+        self._source_deadline = 0.0
+        self._source_epoch = 0
+        self._saver_token = None
         if not no_device:
             threading.Thread(target=self._writer, daemon=True).start()
             threading.Thread(target=self._supervise, daemon=True).start()
@@ -668,8 +710,54 @@ class Device:
     def _frame_session(self):
         return f"{self._host_id}:{self.session}"
 
+    def _lease_locked(self):
+        return f"{self._host_id}:{self._source_epoch}"
+
+    def _switch_source_locked(self):
+        self._source_epoch += 1
+        self._need_full = True
+        if self._pending_frame and not self._pending_frame.started:
+            self._fail_frame_locked()
+
+    def _expire_source_locked(self, now):
+        if self._source and now >= self._source_deadline:
+            self._source = self._source_id = None
+            if not self._saver_token:
+                self._switch_source_locked()
+
+    def claim_source(self, source, source_id):
+        with self._q_lock:
+            if self.status.get("device") == "none":
+                return dict(self._frame_status_locked(), lease=None)
+            now = time.monotonic()
+            self._expire_source_locked(now)
+            # A live Rust renderer has priority; a second client of the same
+            # kind only takes over after the incumbent stops renewing.
+            if self._source is None or (source == "rust" and self._source == "browser"):
+                self._source, self._source_id = source, source_id
+                if not self._saver_token:
+                    self._switch_source_locked()
+            owns = (source, source_id) == (self._source, self._source_id)
+            if owns:
+                self._source_deadline = now + self.SOURCE_TTL
+            lease = self._lease_locked() if owns and not self._saver_token else None
+            return dict(self._frame_status_locked(), lease=lease)
+
+    def start_saver(self):
+        with self._q_lock:
+            self._switch_source_locked()
+            self._saver_token = self._lease_locked()
+            return self._saver_token
+
+    def stop_saver(self, token):
+        with self._q_lock:
+            if token == self._saver_token:
+                self._saver_token = None
+                self._switch_source_locked()
+
     def frame_status(self):
         with self._q_lock:
+            self._expire_source_locked(time.monotonic())
             return self._frame_status_locked()
 
     def _frame_status_locked(self):
@@ -677,17 +765,25 @@ class Device:
             "session": self._frame_session(),
             "ready": self.status.get("device") == "up",
             "accepted": self._frame_seq,
-            "pending": self._pending_frame[0] if self._pending_frame else None,
+            "pending": self._pending_frame.seq if self._pending_frame else None,
             "completed": self._completed_frame,
             "failed": self._failed_frame,
             "need_full": self._need_full,
+            "source": "saver" if self._saver_token else self._source,
         }
 
-    def submit_frame(self, payload, session=None, base=None):
+    def submit_frame(self, payload, session=None, base=None, lease=None, saver_token=None):
         with self._q_lock:
+            self._expire_source_locked(time.monotonic())
             reason = None
             kind = {1: "frame", 2: "patch", 4: "saver"}[payload[0]]
-            if kind != "saver" and session != self._frame_session():
+            if saver_token is not None:
+                allowed = kind == "saver" and saver_token == self._saver_token
+            else:
+                allowed = not self._saver_token and self._source and lease == self._lease_locked()
+            if not allowed:
+                reason = "source"
+            elif saver_token is None and session != self._frame_session():
                 reason = "session"
             elif self._pending_frame:
                 reason = "busy"
@@ -697,13 +793,13 @@ class Device:
                 reason = "queue" if self.status.get("device") == "up" else "device-down"
             else:
                 self._frame_seq += 1
-                self._pending_frame = (self._frame_seq, kind)
+                self._pending_frame = PendingFrame(self._frame_seq, kind, self._source_epoch)
             return dict(self._frame_status_locked(), ok=reason is None, queued=reason is None,
                         reason=reason)
 
     def _fail_frame_locked(self):
         if self._pending_frame:
-            self._failed_frame = self._pending_frame[0]
+            self._failed_frame = self._pending_frame.seq
         self._pending_frame = None
         self._need_full = True
 
@@ -711,14 +807,14 @@ class Device:
         with self._q_lock:
             if self.proc is not proc or not self._pending_frame:
                 return
-            seq, kind = self._pending_frame
-            if event.get("event") != kind:
+            pending = self._pending_frame
+            if not pending.started or event.get("event") != pending.kind:
                 return
             if event.get("ok") != 1:
                 self._fail_frame_locked()
                 return
-            self._completed_frame = seq
-            self._need_full = kind == "saver"
+            self._completed_frame = pending.seq
+            self._need_full = pending.kind == "saver" or pending.epoch != self._source_epoch
             self._pending_frame = None
 
     def _device_down(self, proc, **fields):
@@ -732,9 +828,16 @@ class Device:
         with self._q_lock:
             self._q_bytes -= len(payload)
             proc = self.proc
-            if sess != self.session or (seq is not None and
-                    (not self._pending_frame or seq != self._pending_frame[0])):
+            if sess != self.session:
                 return
+            if seq is not None:
+                self._expire_source_locked(time.monotonic())
+                pending = self._pending_frame
+                if not pending or seq != pending.seq:
+                    return
+                # Once selected, drain this command and its ACK before handing
+                # the writer to the next source. A queued command can be dropped.
+                pending.started = True
         if not proc or proc.poll() is not None or not proc.stdin:
             self._device_down(proc)
             return
@@ -761,7 +864,12 @@ class Device:
     def _spawn(self):
         # 同时只能有一个 sidecar 持有 USB：先确认旧的已经退出，否则 Windows 上两个句柄
         # 会同时打开同一个 CDC 口 → 回包被抢走，看起来就是“时通时不通/卡住”。
-        old = self.proc
+        with self._q_lock:
+            old, self.proc = self.proc, None
+            self.session += 1
+            self.status = dict(self.status, device="connecting")
+            self._fail_frame_locked()
+            self._completed_frame = None
         if old is not None and old.poll() is None:
             try:
                 old.kill()
@@ -777,11 +885,6 @@ class Device:
             except Exception:
                 pass
         self.spawned_at = time.time()
-        with self._q_lock:
-            self.session += 1
-            self.status = dict(self.status, device="connecting")
-            self._fail_frame_locked()
-            self._completed_frame = None
         os.makedirs(CONF_DIR, exist_ok=True)
         err = open(SIDECAR_LOG, "ab")
         cmd = [SIDECAR]
@@ -819,7 +922,7 @@ class Device:
             # 直接跳过 LZ4 更稳。
             env = dict(os.environ, CS80_RAW_FULL="1")
         try:
-            self.proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, bufsize=0, env=env
             )
         except FileNotFoundError:
@@ -831,7 +934,9 @@ class Device:
         self.status = {k: v for k, v in self.status.items() if k == "night"}
         self.status["device"] = "connecting"
         self.last_event = time.time()
-        threading.Thread(target=self._reader, args=(self.proc,), daemon=True).start()
+        with self._q_lock:
+            self.proc = proc
+        threading.Thread(target=self._reader, args=(proc,), daemon=True).start()
         return True
 
     def _reader(self, proc):
@@ -849,7 +954,10 @@ class Device:
             if name not in ("audio", "audio-data", "pcm"):
                 self.last = ev
             if name == "ready":
-                self.status = dict(self.status, device="up", ready=ev)
+                with self._q_lock:
+                    if self.proc is not proc:
+                        break
+                    self.status = dict(self.status, device="up", ready=ev)
                 if BRIGHTNESS_PIN:
                     self.bright_expect = BRIGHTNESS_PIN
                     self.control(1, BRIGHTNESS_PIN)   # 强制模式（CS80_BRIGHTNESS=xxx）
@@ -3392,11 +3500,19 @@ class Handler(BaseHTTPRequestHandler):
             self.rfile.read(n)  # keep-alive：body 必须读掉
             BEAT["at"] = time.time()
             return self._send(200, {"ok": True})
+        if url.path == "/api/push/claim":
+            self.rfile.read(n)
+            source = self.headers.get("X-CS80-Source")
+            source_id = self.headers.get("X-CS80-Client", "")
+            if source not in ("rust", "browser") or not re.fullmatch(r"[a-z0-9-]{1,80}", source_id):
+                return self._send(400, {"error": "invalid push source"})
+            return self._send(200, self.device.claim_source(source, source_id))
         if url.path == "/api/frame":
             body = self.rfile.read(n)
             if len(body) != n or len(body) != 800 * 1280 * 3:
                 return self._send(400, {"error": "frame must be %d bytes, got %d" % (800 * 1280 * 3, len(body))})
-            result = self.device.submit_frame(b"\x01" + body, self.headers.get("X-CS80-Session"))
+            result = self.device.submit_frame(b"\x01" + body, self.headers.get("X-CS80-Session"),
+                                              lease=self.headers.get("X-CS80-Lease"))
             PUSH["at"] = time.time()
             if result["queued"]:
                 PUSH["n"] += 1
@@ -3414,7 +3530,8 @@ class Handler(BaseHTTPRequestHandler):
             if bad:
                 return self._send(400, {"error": "bad patch body"})
             result = self.device.submit_frame(b"\x02" + body, self.headers.get("X-CS80-Session"),
-                                              self.headers.get("X-CS80-Base"))
+                                              self.headers.get("X-CS80-Base"),
+                                              lease=self.headers.get("X-CS80-Lease"))
             PUSH["at"] = time.time()
             if result["queued"]:
                 PUSH["n"] += 1
@@ -3427,8 +3544,10 @@ class Handler(BaseHTTPRequestHandler):
                 rgb = parse_color(spec)
             except ValueError:
                 return self._send(400, {"error": "color 需要 #RRGGBB 或 %s" % "/".join(PATTERN_COLORS)})
-            ok = self.device.submit_frame(b"\x04" + solid_bgr565(rgb))["queued"]
-            return self._send(200, {"ok": ok, "color": spec})
+            result = self.device.submit_frame(b"\x04" + solid_bgr565(rgb),
+                                              self.headers.get("X-CS80-Session"),
+                                              lease=self.headers.get("X-CS80-Lease"))
+            return self._send(200, dict(result, color=spec))
         if url.path == "/api/pages/active":
             body = json.loads(self.rfile.read(n) or b"{}")
             layout = load_layout()
@@ -3525,7 +3644,7 @@ class Handler(BaseHTTPRequestHandler):
                     self.device.night_override = arg
                     self.device.bright_expect = arg
                     self.device.control(cmd, arg)
-                elif hasattr(self.device, "_set_bright"):
+                elif self.device.status.get("device") != "none":
                     self.device._set_bright(arg)   # 记住偏好 + 下发（不再几十秒后又刷回 100）
                 else:
                     self.device.control(cmd, arg)

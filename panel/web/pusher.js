@@ -9,7 +9,7 @@ const PATCH_TIMEOUT = 5000;
 const FULL_TIMEOUT = 30000;
 
 export class Pusher {
-  constructor() {
+  constructor({ editOnly = false } = {}) {
     this.canvas = document.createElement('canvas');
     this.canvas.width = W;
     this.canvas.height = H;
@@ -19,10 +19,22 @@ export class Pusher {
     this.revision = 0;
     this.fullNeeded = true;
     this.busy = false;
-    this.paused = false; /* 暂停提交：屏上定格，USB 保活照常 → 用来判断「屏幕自身的闪」 */
+    this.editOnly = editOnly;
+    this.userPaused = false;
+    this.saverActive = false;
+    this.interacting = false;
+    this.clientId = editOnly ? null : Array.from(crypto.getRandomValues(new Uint8Array(16)),
+      (n) => n.toString(16).padStart(2, '0')).join('');
+    this.lease = null;
+    this.source = null;
+    this.onSource = null;
     this.session = null;
     this.stats = { wire: 0, ms: 0, tiles: 0, kind: '-' };
     this.onStats = null;
+  }
+
+  frameHeaders() {
+    return { 'X-CS80-Session': this.session, 'X-CS80-Lease': this.lease };
   }
 
   markFull() {
@@ -128,22 +140,32 @@ export class Pusher {
   }
 
   async tick(tiles) {
-    if (this.busy || this.paused || !state.layout) return;
+    if (this.busy || this.editOnly || !state.layout) return;
     this.busy = true;
     try {
-      const status = await api('/api/push/status', { signal: AbortSignal.timeout(PATCH_TIMEOUT) });
-      if (!status.ready || status.pending !== null) return;
-      if (status.session !== this.session || status.need_full || status.completed !== this.prevSeq) {
+      const status = await api('/api/push/claim', {
+        method: 'POST',
+        headers: { 'X-CS80-Source': 'browser', 'X-CS80-Client': this.clientId },
+        signal: AbortSignal.timeout(PATCH_TIMEOUT),
+      });
+      if (status.lease !== this.lease || status.session !== this.session ||
+          (status.pending === null && (status.need_full || status.completed !== this.prevSeq))) {
         this.markFull();
       }
+      const sourceChanged = status.source !== this.source || Boolean(status.lease) !== Boolean(this.lease);
+      this.source = status.source;
+      this.lease = status.lease;
       this.session = status.session;
+      if (sourceChanged && this.onSource) this.onSource();
+      if (!status.lease || !status.ready || status.pending !== null ||
+          this.userPaused || this.saverActive || this.interacting) return;
       const revision = this.revision;
       await this.compose(tiles);
-      if (this.paused || revision !== this.revision) return;
+      if (this.userPaused || this.saverActive || this.interacting || revision !== this.revision) return;
       const img = this.ctx.getImageData(0, 0, W, H).data;
       const buf = this.toBgr565(img);
       const t0 = performance.now();
-      const headers = { 'X-CS80-Session': this.session };
+      const headers = this.frameHeaders();
       const dirty = this.fullNeeded || !this.prev ? null : this.diff(this.prev, buf);
       if (dirty && !dirty.length) return;
       const patch = dirty && dirty.length <= 120;
