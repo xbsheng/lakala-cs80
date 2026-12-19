@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use serde_json::Value;
 use skia_safe::{Color, Rect};
@@ -7,7 +7,7 @@ use crate::assets::Assets;
 use crate::canvas::{Align, Baseline, Canvas2D};
 use crate::data::Need;
 use crate::theme::Theme;
-use crate::widgets::common::{card, rows_for};
+use crate::widgets::common::{card, now_ms, rows_for};
 
 pub fn needs(_cfg: &Value) -> Vec<Need> {
     vec![Need::new("agents", vec![], Duration::from_secs(3))]
@@ -111,8 +111,4 @@ pub fn draw(c: &mut Canvas2D, r: Rect, cfg: &Value, d: &Value, t: &Theme, assets
         c.fill_text(right, inner.rect.right, cy);
         c.set_alpha(1.0);
     }
-}
-
-fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }

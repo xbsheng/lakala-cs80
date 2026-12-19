@@ -1,4 +1,4 @@
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Timelike};
 use serde_json::Value;
 use skia_safe::Rect;
 
@@ -16,7 +16,7 @@ pub fn draw(c: &mut Canvas2D, r: Rect, cfg: &Value, _d: &Value, t: &Theme) {
     let label = cfg.get("label").and_then(Value::as_str).unwrap_or("倒计时");
     let time = cfg.get("time").and_then(Value::as_str).unwrap_or("18:00");
     let inner = card(c, r, t, label, time, t.fg4, pad);
-    let now = Local::now();
+    let now = crate::clock::local();
     let (h, m) = time
         .split_once(':')
         .and_then(|(h, m)| Some((h.parse::<u32>().ok()?, m.parse::<u32>().ok()?)))
