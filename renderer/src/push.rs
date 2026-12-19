@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use serde::Deserialize;
+use crate::perf;
 use skia_safe::{ColorType, Surface};
 
 pub const WIDTH: usize = 800;
@@ -12,6 +13,7 @@ pub struct Push {
     agent: ureq::Agent,
     prev: Option<Vec<u16>>,
     prev_seq: Option<u64>,
+    ack_started: Option<std::time::Instant>,
     session: String,
     client_id: String,
     lease: String,
@@ -49,6 +51,7 @@ impl Push {
             agent,
             prev: None,
             prev_seq: None,
+            ack_started: None,
             session: String::new(),
             client_id: format!("{}-{started}", std::process::id()),
             lease: String::new(),
@@ -103,7 +106,10 @@ impl Push {
         if self.backing_off() {
             return false;
         }
-        let status = match self.claim() {
+        let started = perf::start();
+        let status = self.claim();
+        perf::elapsed("http_claim", started);
+        let status = match status {
             Ok(status) => status,
             Err(e) => {
                 self.fail(e, "status");
@@ -117,15 +123,20 @@ impl Push {
         if !status.ready || status.pending.is_some() {
             return false;
         }
+        if self.session == status.session && status.completed == self.prev_seq && !status.need_full {
+            perf::elapsed("ack_observed", self.ack_started.take());
+        }
         if self.lease != lease || self.session != status.session || status.need_full ||
             status.completed != self.prev_seq {
             self.prev = None;
             self.prev_seq = None;
+            self.ack_started = None;
         }
         self.session = status.session;
         self.lease = lease;
 
         let mut curr = std::mem::take(&mut self.scratch);
+        if curr.capacity() < WIDTH * HEIGHT { perf::buffer(WIDTH * HEIGHT * 2); }
         curr.resize(WIDTH * HEIGHT, 0);
         self.fill_bgr565(surface, &mut curr);
         let dirty = self.prev.as_ref().map(|prev| diff(prev, &curr));
@@ -143,7 +154,9 @@ impl Push {
     }
 
     fn patch(&mut self, dirty: Vec<(usize, usize)>, curr: Vec<u16>) -> bool {
-        let mut body = Vec::with_capacity(4 + dirty.len() * (4 + TILE_W * TILE_H * 2));
+        let len = 4 + dirty.len() * (4 + TILE_W * TILE_H * 2);
+        perf::buffer(len);
+        let mut body = Vec::with_capacity(len);
         body.extend_from_slice(&(dirty.len() as u32).to_le_bytes());
         for (tx, ty) in dirty {
             body.extend_from_slice(&((tx * TILE_W) as u16).to_le_bytes());
@@ -160,9 +173,13 @@ impl Push {
     }
 
     fn submit(&mut self, path: &str, body: &[u8], curr: Vec<u16>) -> bool {
-        match self.post(path, body) {
+        let started = perf::start();
+        let posted = self.post(path, body);
+        perf::elapsed("http_submit", started);
+        match posted {
             Ok(Some(seq)) => {
                 self.prev_seq = Some(seq);
+                self.ack_started = started;
                 self.scratch = self.prev.replace(curr).unwrap_or_default();
                 true
             }
@@ -222,6 +239,7 @@ impl Push {
         let pixmap = image.peek_pixels().expect("pixmap");
         let info = pixmap.info();
         let bytes = pixmap.bytes().expect("pixels");
+        if self.rgba.capacity() < bytes.len() { perf::buffer(bytes.len()); }
         self.rgba.clear();
         self.rgba.extend_from_slice(bytes);
         let bgra = matches!(info.color_type(), ColorType::BGRA8888);
@@ -229,6 +247,7 @@ impl Push {
     }
 
     fn fill_bgr565(&mut self, surface: &mut Surface, out: &mut [u16]) {
+        let started = perf::start();
         let (bgra, _width) = self.fill_rgba(surface);
         let bytes = &self.rgba;
         for (i, px) in out.iter_mut().enumerate() {
@@ -240,11 +259,14 @@ impl Push {
             };
             *px = (((b as u16) & 0xf8) << 8) | (((g as u16) & 0xfc) << 3) | ((r as u16) >> 3);
         }
+        perf::elapsed("convert_565", started);
     }
 
     fn rgb888(&mut self, surface: &mut Surface) -> Vec<u8> {
+        let started = perf::start();
         let (bgra, _) = self.fill_rgba(surface);
         let bytes = &self.rgba;
+        perf::buffer(WIDTH * HEIGHT * 3);
         let mut out = vec![0u8; WIDTH * HEIGHT * 3];
         for i in 0..WIDTH * HEIGHT {
             let p = i * 4;
@@ -259,6 +281,7 @@ impl Push {
                 out[q + 2] = bytes[p + 2];
             }
         }
+        perf::elapsed("convert_rgb", started);
         out
     }
 }

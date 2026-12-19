@@ -5,6 +5,7 @@ mod layout;
 mod lunar;
 mod notify;
 mod pages;
+mod perf;
 mod preview;
 mod push;
 mod theme;
@@ -28,6 +29,7 @@ use crate::push::Push;
 use crate::theme::Theme;
 
 fn main() -> Result<()> {
+    perf::init();
     let mut host = "http://127.0.0.1:8787".to_string();
     let mut layout_path: Option<PathBuf> = None;
     let mut out = "/tmp/cs80-renderer.png".to_string();
@@ -209,6 +211,7 @@ fn main() -> Result<()> {
         if let Some(p) = &mut pusher {
             p.push(&mut surface);
         }
+        perf::elapsed("frame", Some(started));
         thread::sleep(frame_time.saturating_sub(started.elapsed()));
     }
 }
@@ -244,12 +247,17 @@ fn load_layout(store: &DataStore, path: Option<&PathBuf>) -> Result<Layout> {
 }
 
 fn empty_surface(theme: &Theme) -> Surface {
+    let started = perf::start();
+    perf::buffer(800 * 1280 * 4);
     let mut surface = surfaces::raster_n32_premul((800, 1280)).expect("surface");
     surface.canvas().clear(theme.bg);
+    perf::elapsed("render", started);
     surface
 }
 
 fn render_page(page: &LayoutPage, data: &DataStore, fonts: &Fonts, theme: &Theme, assets: &mut Assets) -> Surface {
+    let started = perf::start();
+    perf::buffer(800 * 1280 * 4);
     let mut surface = surfaces::raster_n32_premul((800, 1280)).expect("surface");
     let canvas = surface.canvas();
     canvas.clear(theme.bg);
@@ -269,15 +277,19 @@ fn render_page(page: &LayoutPage, data: &DataStore, fonts: &Fonts, theme: &Theme
         }
         pages::draw(page, &mut c, &value, 800.0, 1280.0, theme);
     }
+    perf::elapsed("render", started);
     surface
 }
 
 // raster surface 走 encode_to_data 没有替代 API（新 API 针对 GPU 上下文），保持弃用但可用。
 #[allow(deprecated)]
 fn encode_png(surface: &mut Surface) -> Vec<u8> {
+    let started = perf::start();
     let image = surface.image_snapshot();
-    image
+    let png = image
         .encode_to_data(EncodedImageFormat::PNG)
         .map(|d| d.as_bytes().to_vec())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    perf::elapsed("png", started);
+    png
 }
