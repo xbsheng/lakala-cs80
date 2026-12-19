@@ -997,12 +997,12 @@ int main(int argc, char **argv) {
         if (send_cmd(&l, QD_HELLO, 10, 0, 0, NULL, 0) || wait_ack(&l, l.seq, ACK_TRIES))
           link_lost("no-ack-state");
         uint32_t brightness = reply_body[1], backlight = reply_body[2], edges = reply_body[3], detail = reply_body[5];
-        json("{\"event\":\"state\",\"brightness\":%u,\"backlight\":%u,\"edges\":%u,\"detail\":%u}", brightness,
-             backlight, edges, detail);
+        json("{\"event\":\"state\",\"ok\":%d,\"brightness\":%u,\"backlight\":%u,\"edges\":%u,\"detail\":%u}",
+             reply_body[0] == 0, brightness, backlight, edges, detail);
       } else if (cmd == CTL_HELLO) {
-        send_cmd(&l, QD_HELLO, 0, 0, 0, NULL, 0);
-        wait_ack(&l, l.seq, 40);
-        json("{\"event\":\"hello\",\"block\":%u}", reply_body[5]);
+        if (send_cmd(&l, QD_HELLO, 0, 0, 0, NULL, 0) || wait_ack(&l, l.seq, 40))
+          link_lost("no-ack-hello");
+        json("{\"event\":\"hello\",\"ok\":%d,\"block\":%u}", reply_body[0] == 0, reply_body[5]);
       } else {
         json("{\"event\":\"control\",\"ok\":0,\"err\":\"unknown-cmd\"}");
       }
