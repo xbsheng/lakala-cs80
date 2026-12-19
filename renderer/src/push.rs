@@ -456,7 +456,7 @@ mod tests {
     }
 
     #[test]
-    fn slow_submit_coalesces_burst_before_diff_and_exits() {
+    fn slow_submit_coalesces_burst_and_recovers_after_reconnect() {
         use serde_json::json;
         use skia_safe::{Color, Paint, Rect};
         use std::sync::mpsc;
@@ -472,6 +472,7 @@ mod tests {
         let simulator = thread::spawn(move || {
             let mut seq = 0;
             let mut observed_pending = false;
+            let mut reconnected = false;
             loop {
                 let mut req = server.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
                 let mut body = Vec::new();
@@ -485,13 +486,31 @@ mod tests {
                             observed_pending = true;
                         }
                     }
-                    "/api/frame" => {
-                        assert_eq!(seq, 0);
+                    "/api/frame" if seq == 0 => {
                         assert!(body.chunks_exact(3).all(|pixel| pixel == [255, 0, 0]));
                         assert_eq!(body.len(), WIDTH * HEIGHT * 3);
                         blocking.send(()).unwrap();
                         released.recv_timeout(Duration::from_secs(5)).unwrap();
                         seq = 1;
+                        queued = true;
+                    }
+                    "/api/frame" => {
+                        assert!(reconnected);
+                        assert_eq!(seq, 2);
+                        let session = req.headers().iter()
+                            .find(|h| h.field.equiv("X-CS80-Session"))
+                            .unwrap();
+                        assert_eq!(session.value.as_str(), "restored");
+                        assert_eq!(body.len(), WIDTH * HEIGHT * 3);
+                        for (i, pixel) in body.chunks_exact(3).enumerate() {
+                            let expected = if i % WIDTH < TILE_W && i / WIDTH < TILE_H {
+                                [0, 0, 255]
+                            } else {
+                                [255, 0, 0]
+                            };
+                            assert_eq!(pixel, expected);
+                        }
+                        seq = 3;
                         queued = true;
                     }
                     "/api/patch" => {
@@ -510,14 +529,27 @@ mod tests {
                     }
                     url => panic!("unexpected request {url}"),
                 }
+                let completed = if reconnected {
+                    (seq == 3 && !queued).then_some(3)
+                } else if ack && seq > 0 {
+                    Some(if queued { seq - 1 } else { seq })
+                } else {
+                    None
+                };
                 let status = json!({
-                    "session": "test", "lease": "lease", "ready": true, "accepted": seq,
-                    "completed": if ack && seq > 0 { Some(if queued { seq - 1 } else { seq }) } else { None },
+                    "session": if reconnected { "restored" } else { "test" },
+                    "lease": "lease", "ready": true, "accepted": seq,
+                    "completed": completed,
                     "pending": (queued || (seq == 1 && !ack)).then_some(seq),
-                    "need_full": seq == 0, "queued": queued,
+                    "need_full": seq == 0 || (reconnected && completed.is_none()), "queued": queued,
                 });
                 req.respond(tiny_http::Response::from_string(status.to_string())).unwrap();
                 if seq == 2 && !queued {
+                    // The renderer publishes nothing else. A new session must
+                    // recover the worker's latest snapshot as a full frame.
+                    reconnected = true;
+                }
+                if seq == 3 && !queued {
                     break;
                 }
             }

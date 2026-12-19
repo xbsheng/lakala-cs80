@@ -16,6 +16,19 @@ from urllib.error import URLError
 from urllib.request import urlopen
 
 
+class LoopbackServer(ThreadingHTTPServer):
+    def __init__(self, address):
+        super().__init__(address, Host)
+        self.fixture_errors = []
+
+    def handle_error(self, request, client_address):
+        error = sys.exc_info()[1]
+        if isinstance(error, (BrokenPipeError, ConnectionResetError)):
+            return
+        self.fixture_errors.append(error)
+        super().handle_error(request, client_address)
+
+
 class Host(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
@@ -84,7 +97,7 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
              "config": {"text": "CS80 fixed workload"}},
         ]},
     ]}
-    with ThreadingHTTPServer(("127.0.0.1", 0), Host) as server, tempfile.TemporaryFile() as log:
+    with LoopbackServer(("127.0.0.1", 0)) as server, tempfile.TemporaryFile() as log:
         server.layout = layout
         server.state_lock = threading.Lock()
         server.seq, server.completed, server.ack_at = 0, None, 0
@@ -131,6 +144,7 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
             server.shutdown()
             thread.join()
         assert process.returncode in (0, -15), process.returncode
+        assert not server.fixture_errors, server.fixture_errors
         assert not preview or preview_ms is not None
         log.seek(0)
         samples = defaultdict(list)
