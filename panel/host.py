@@ -12,6 +12,7 @@
 不负责画像素：像素由浏览器画布算出来再 POST 进来（路线 A：一份渲染代码即编辑器又是设备像素源）。
 """
 import argparse
+import copy
 import datetime
 import hashlib
 import json
@@ -95,38 +96,51 @@ DEFAULT_LAYOUT = {
 
 
 def migrate_layout(layout):
-    """v1（顶层 widgets）→ v2（pages）。idempotent。"""
+    """迁移旧版布局，并保留 v2 页面类型和配置。"""
     if not layout:
-        return json.loads(json.dumps(DEFAULT_LAYOUT))
+        return copy.deepcopy(DEFAULT_LAYOUT)
     if layout.get("version") == 2 and isinstance(layout.get("pages"), list) and layout["pages"]:
-        pass
+        layout = dict(layout)
     elif isinstance(layout.get("widgets"), list):
-        layout = {
-            "version": 2,
-            "theme": layout.get("theme") or {},
-            "activePage": "main",
-            "pages": [{"id": "main", "name": "主页", "type": "grid", "widgets": layout["widgets"]}],
-        }
+        layout = dict(layout)
+        widgets = layout.pop("widgets")
+        layout.update(version=2, activePage="main", pages=[
+            {"id": "main", "name": "主页", "type": "grid", "widgets": widgets},
+            copy.deepcopy(DEFAULT_LAYOUT["pages"][1]),
+        ])
+        layout.setdefault("theme", {})
     else:
-        return json.loads(json.dumps(DEFAULT_LAYOUT))
+        return copy.deepcopy(DEFAULT_LAYOUT)
     pages = []
+    # 保留已有 ID 的第一次出现；补齐或修复 ID 时避开后面页面的显式 ID。
+    reserved_ids = {p["id"] for p in layout["pages"] if isinstance(p.get("id"), str) and p["id"]}
+    used_ids = set()
     for i, page in enumerate(layout["pages"]):
         p = dict(page)
-        p.setdefault("id", "page%d" % i)
+        page_id = p.get("id")
+        if not isinstance(page_id, str) or not page_id or page_id in used_ids:
+            base = page_id if isinstance(page_id, str) and page_id else f"page{i}"
+            page_id = base
+            suffix = 2
+            while page_id in reserved_ids or page_id in used_ids:
+                page_id = f"{base}-{suffix}"
+                suffix += 1
+        p["id"] = page_id
+        used_ids.add(page_id)
         p.setdefault("name", p["id"])
         p.setdefault("type", "grid")
         if p["type"] == "grid":
-            p["widgets"] = p.get("widgets") or []
-        else:
+            if not isinstance(p.get("widgets"), list):
+                p["widgets"] = []
+        elif p["type"] == "custom":
             p.setdefault("module", "pages/stock.js")
             p.setdefault("config", {})
+        elif p["type"] == "rust":
+            p.setdefault("config", {})
         pages.append(p)
-    if not any(p["type"] == "custom" for p in pages):
-        pages.append(json.loads(json.dumps(DEFAULT_LAYOUT["pages"][1])))  # 默认带一个自定义股票页
     layout["pages"] = pages
-    ids = [p["id"] for p in pages]
-    if layout.get("activePage") not in ids:
-        layout["activePage"] = ids[0]
+    if layout.get("activePage") not in [p["id"] for p in pages]:
+        layout["activePage"] = pages[0]["id"]
     return layout
 
 
