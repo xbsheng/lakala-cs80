@@ -1,5 +1,6 @@
 mod assets;
 mod canvas;
+mod clock;
 mod data;
 mod layout;
 mod lunar;
@@ -17,7 +18,7 @@ use std::path::PathBuf;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::Result;
+use anyhow::{bail, Context, Result};
 use serde_json::Value;
 use skia_safe::{surfaces, Surface};
 
@@ -35,6 +36,9 @@ fn main() -> Result<()> {
     let mut out = "/tmp/cs80-renderer.png".to_string();
     let mut push_enabled = false;
     let mut once = false;
+    let mut wait_data = false;
+    let mut at = None;
+    let mut font_file = None;
     let mut preview_port = 8788u16;
     let mut preview_bind = "0.0.0.0".to_string();
     let mut fps = 5.0f32;
@@ -65,14 +69,34 @@ fn main() -> Result<()> {
             }
             "--push" => { push_enabled = true; i += 1; }
             "--once" => { once = true; i += 1; }
+            "--wait-data" => { wait_data = true; i += 1; }
+            "--at" => {
+                let value = args.get(i + 1).context("--at requires an RFC 3339 timestamp")?;
+                at = Some(chrono::DateTime::parse_from_rfc3339(value)?);
+                i += 2;
+            }
+            "--font-file" => {
+                let path = args.get(i + 1).context("--font-file requires a font path")?;
+                font_file = Some(PathBuf::from(path));
+                i += 2;
+            }
             other => { eprintln!("unknown arg: {other}"); i += 1; }
         }
+    }
+    if !once && (wait_data || at.is_some() || font_file.is_some()) {
+        bail!("--wait-data, --at and --font-file require --once");
+    }
+    if let Some(at) = at {
+        clock::freeze(at.to_utc());
     }
 
     let data = DataStore::new(&host);
     let watch_layout = layout_path.is_none();
     let (mut layout, mut last_layout) = load_layout(&data, layout_path.as_ref())?;
-    let fonts = Fonts::new();
+    let fonts = match font_file {
+        Some(path) => Fonts::from_file(&path)?,
+        None => Fonts::new(),
+    };
     let theme = Theme::default();
     let mut assets = Assets::new();
     // 顶部消息弹窗；CS80_NOTIFY_DEMO=1 启动就来一条，方便看动效。
@@ -93,10 +117,19 @@ fn main() -> Result<()> {
 
     let mut surface = make_surface();
     if once {
-        let values = page_values(layout.active_page(), &data);
+        let page = layout.active_page();
+        let values = if wait_data {
+            wait_for_page_data(page, &data)?
+        } else {
+            page_values(page, |need| data.get(need))
+        };
         render_page(
-            &mut surface, layout.active_page(), &values, &fonts, &theme, &mut assets,
+            &mut surface, page, &values, &fonts, &theme, &mut assets,
         );
+        if notifier.visible() {
+            let mut canvas = Canvas2D::new(surface.canvas(), &fonts);
+            notifier.draw_held(&mut canvas, &theme, &mut assets);
+        }
         let png = preview::encode_png(surface.image_snapshot());
         fs::write(&out, &png)?;
         println!("wrote {out} ({} bytes)", png.len());
@@ -176,7 +209,7 @@ fn main() -> Result<()> {
                 notifier.poll(&data.get(&notify::need()));
                 dirty |= visible != notifier.visible();
             }
-            let latest = page_values(layout.active_page(), &data);
+            let latest = page_values(layout.active_page(), |need| data.get(need));
             if latest != values {
                 values = latest;
                 dirty = true;
@@ -239,7 +272,7 @@ fn main() -> Result<()> {
             let active_image = active_due.then(|| surface.image_snapshot());
             let page_image = requested.and_then(|id| {
                 let page = layout.pages.iter().find(|page| page.id == id)?;
-                let values = page_values(Some(page), &data);
+                let values = page_values(Some(page), |need| data.get(need));
                 let pv = preview_surface.get_or_insert_with(make_surface);
                 render_page(pv, Some(page), &values, &fonts, &theme, &mut assets);
                 Some((id, pv.image_snapshot()))
@@ -307,17 +340,39 @@ fn make_surface() -> Surface {
     surfaces::raster_n32_premul((push::WIDTH as i32, push::HEIGHT as i32)).expect("surface")
 }
 
-fn page_values(page: Option<&LayoutPage>, data: &DataStore) -> Vec<Value> {
-    fn last_value(data: &DataStore, needs: Vec<data::Need>) -> Value {
-        needs.into_iter().map(|need| data.get(&need)).last().unwrap_or(Value::Null)
-    }
+fn page_values(page: Option<&LayoutPage>, mut get: impl FnMut(&data::Need) -> Value) -> Vec<Value> {
+    let mut last_value = |needs: Vec<data::Need>| {
+        needs.iter().map(&mut get).last().unwrap_or(Value::Null)
+    };
 
     match page {
         Some(page) if page.kind == "grid" => page.widgets.iter()
-            .map(|widget| last_value(data, widgets::needs(widget)))
+            .map(|widget| last_value(widgets::needs(widget)))
             .collect(),
-        Some(page) => vec![last_value(data, pages::needs(page))],
+        Some(page) => vec![last_value(pages::needs(page))],
         None => Vec::new(),
+    }
+}
+
+fn wait_for_page_data(page: Option<&LayoutPage>, data: &DataStore) -> Result<Vec<Value>> {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let mut pending = std::collections::BTreeSet::new();
+        let values = page_values(page, |need| {
+            let value = data.get(need);
+            if value["loading"] == true {
+                pending.insert(need.kind.clone());
+            }
+            value
+        });
+        if pending.is_empty() {
+            return Ok(values);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("timed out waiting for page data: {pending:?}");
+        }
+        thread::park_timeout(remaining);
     }
 }
 

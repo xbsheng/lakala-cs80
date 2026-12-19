@@ -191,7 +191,16 @@ impl Notifier {
         if alpha <= 0.01 {
             return;
         }
+        Self::draw_banner(b, c, t, assets, y, alpha);
+    }
 
+    pub fn draw_held(&self, c: &mut Canvas2D, t: &Theme, assets: &mut Assets) {
+        if let Some(banner) = self.queue.front() {
+            Self::draw_banner(banner, c, t, assets, CARD_Y, 1.0);
+        }
+    }
+
+    fn draw_banner(b: &Banner, c: &mut Canvas2D, t: &Theme, assets: &mut Assets, y: f32, alpha: f32) {
         c.save();
         c.set_alpha(alpha);
         let card = Rect::from_xywh(CARD_X, y, CARD_W, CARD_H);

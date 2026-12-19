@@ -26,6 +26,13 @@ pub struct Fonts {
 }
 
 impl Fonts {
+    pub fn from_file(path: &std::path::Path) -> anyhow::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let face = FontMgr::new().new_from_data(Data::new_copy(&bytes), 0)
+            .ok_or_else(|| anyhow::anyhow!("could not load font {}", path.display()))?;
+        Ok(Self { sans: face.clone(), mono: face })
+    }
+
     pub fn new() -> Self {
         let mgr = FontMgr::new();
         // 先试 Linux 设备上的字体文件，再按家族名找系统字体（macOS CoreText / Linux fontconfig）。
