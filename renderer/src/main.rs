@@ -91,12 +91,9 @@ fn main() -> Result<()> {
         notifier.push_demo();
     }
 
+    let mut surface = make_surface();
     if once {
-        let page = layout.active_page();
-        let mut surface = match page {
-            Some(p) => render_page(p, &data, &fonts, &theme, &mut assets),
-            None => empty_surface(&theme),
-        };
+        render_page(&mut surface, layout.active_page(), &data, &fonts, &theme, &mut assets);
         let png = encode_png(&mut surface);
         fs::write(&out, &png)?;
         println!("wrote {out} ({} bytes)", png.len());
@@ -126,6 +123,7 @@ fn main() -> Result<()> {
         None
     };
 
+    let mut preview_surface = None;
     let mut last_layout = serde_json::to_string(&layout)?;
     let mut last_poll = Instant::now();
     println!("renderer: layout={} fps={fps} push={push_enabled}", layout.active_page().map(|p| p.id.as_str()).unwrap_or("-"));
@@ -171,11 +169,7 @@ fn main() -> Result<()> {
 
         let saver_playing = data.screensaver_playing();
 
-        let surface = match layout.active_page() {
-            Some(page) => render_page(page, &data, &fonts, &theme, &mut assets),
-            None => empty_surface(&theme),
-        };
-        let mut surface = surface;
+        render_page(&mut surface, layout.active_page(), &data, &fonts, &theme, &mut assets);
         // 通知横幅叠在页面之上（屏保期间不画，随推帧一起停）。
         if !saver_playing {
             notifier.poll(&data.get(&notify::need()));
@@ -202,8 +196,9 @@ fn main() -> Result<()> {
             }
             // 每帧最多额外渲染一个预览页，独立于设备推帧。
             if let Some(page) = requested.and_then(|id| layout.pages.iter().find(|p| p.id == id)) {
-                let mut pv = render_page(page, &data, &fonts, &theme, &mut assets);
-                let png = encode_png(&mut pv);
+                let pv = preview_surface.get_or_insert_with(make_surface);
+                render_page(pv, Some(page), &data, &fonts, &theme, &mut assets);
+                let png = encode_png(pv);
                 p.lock().unwrap().publish_page(&page.id, png);
             }
         }
@@ -246,39 +241,41 @@ fn load_layout(store: &DataStore, path: Option<&PathBuf>) -> Result<Layout> {
     Ok(serde_json::from_value(value)?)
 }
 
-fn empty_surface(theme: &Theme) -> Surface {
-    let started = perf::start();
-    perf::buffer(800 * 1280 * 4);
-    let mut surface = surfaces::raster_n32_premul((800, 1280)).expect("surface");
-    surface.canvas().clear(theme.bg);
-    perf::elapsed("render", started);
-    surface
+fn make_surface() -> Surface {
+    perf::buffer(push::WIDTH * push::HEIGHT * 4);
+    surfaces::raster_n32_premul((push::WIDTH as i32, push::HEIGHT as i32)).expect("surface")
 }
 
-fn render_page(page: &LayoutPage, data: &DataStore, fonts: &Fonts, theme: &Theme, assets: &mut Assets) -> Surface {
+fn render_page(
+    surface: &mut Surface,
+    page: Option<&LayoutPage>,
+    data: &DataStore,
+    fonts: &Fonts,
+    theme: &Theme,
+    assets: &mut Assets,
+) {
     let started = perf::start();
-    perf::buffer(800 * 1280 * 4);
-    let mut surface = surfaces::raster_n32_premul((800, 1280)).expect("surface");
     let canvas = surface.canvas();
     canvas.clear(theme.bg);
     let mut c = Canvas2D::new(canvas, fonts);
-    if page.kind == "grid" {
-        for w in &page.widgets {
+    if let Some(page) = page {
+        if page.kind == "grid" {
+            for w in &page.widgets {
+                let mut value = Value::Null;
+                for need in widgets::needs(w) {
+                    value = data.get(&need);
+                }
+                widgets::draw(w, &mut c, &value, theme, assets);
+            }
+        } else {
             let mut value = Value::Null;
-            for need in widgets::needs(w) {
+            for need in pages::needs(page) {
                 value = data.get(&need);
             }
-            widgets::draw(w, &mut c, &value, theme, assets);
+            pages::draw(page, &mut c, &value, 800.0, 1280.0, theme);
         }
-    } else {
-        let mut value = Value::Null;
-        for need in pages::needs(page) {
-            value = data.get(&need);
-        }
-        pages::draw(page, &mut c, &value, 800.0, 1280.0, theme);
     }
     perf::elapsed("render", started);
-    surface
 }
 
 // raster surface 走 encode_to_data 没有替代 API（新 API 针对 GPU 上下文），保持弃用但可用。
