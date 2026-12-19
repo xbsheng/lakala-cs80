@@ -28,6 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -286,7 +287,7 @@ class Saver:
             buf = read_exact(frame)
             if buf is None:
                 break
-            if not self.device.send(b"\x04" + buf):
+            if not self.device.submit_frame(b"\x04" + buf)["queued"]:
                 time.sleep(0.2)  # 设备没连上就慢一点，别空转
                 continue
             self.frames += 1
@@ -627,12 +628,13 @@ def xxh32(data, seed=0):
 class Device:
     """独占 USB 的 sidecar 进程 + 自愈：进程死了/链路死了都自动重启并重新枚举设备。"""
 
-    def __init__(self):
+    def __init__(self, no_device=False):
         self.lock = threading.Lock()
         self.session = 0
+        self._host_id = uuid.uuid4().hex
         self.proc = None
         self.fail_streak = 0     # 连续 ok=0 的帧/patch 数 → UI 提示拔插复位
-        self.status = {"device": "connecting"}
+        self.status = {"device": "none" if no_device else "connecting"}
         self.last = None
         self.last_event = 0.0
         self.user_brightness = None  # 本进程里用户手动设过亮度
@@ -647,51 +649,114 @@ class Device:
         self.com = ""  # Windows：QDC1 数据串口（自动从注册表识别）
         self.audio_lock = threading.Lock()  # 上传/播放串行，避免两个请求交错
         self._audio_hash = {}  # (路径, 大小, mtime) → XXH32，重复播放不重算
-        # ---- 发往 sidecar 的写队列 ----
-        # 为什么不让 HTTP 线程直接写 sidecar 的 stdin：设备偶尔会 2~3 秒才回 ACK，
-        # 期间 sidecar 不读 stdin，管道写满后 HTTP 请求就会卡住 → 浏览器 pusher.busy
-        # 永远为 true，整条链路停摆。改成有界队列 + 单独写线程：HTTP 立刻返回，
-        # 积压的帧按序补发，设备慢只会让画面晚一点，不会把上层一起拖死。
-        # 只留很小的缓冲：设备正常 5 ms 回 ACK，4 条足够；队列一旦变大，
-        # sidecar 会在设备卡顿后把积压一口气灌进去 → 固件接收超时（status=8）雪崩。
+        # Control/audio keep their FIFO. Only one screen update can await a sidecar
+        # result, so ACKs cannot be confused with a later full frame or patch.
         self.q = queue.Queue(maxsize=4)
         self._q_lock = threading.Lock()
         self._q_bytes = 0
-        self.Q_MAX_BYTES = 6 << 20  # 一条整帧 3 MB + 若干 patch；再多就返回 ok:false
-        threading.Thread(target=self._writer, daemon=True).start()
-        threading.Thread(target=self._supervise, daemon=True).start()
-        threading.Thread(target=self._poll_state, daemon=True).start()
+        self.Q_MAX_BYTES = 6 << 20
+        self._frame_seq = 0
+        self._completed_frame = None
+        self._failed_frame = None
+        self._pending_frame = None
+        self._need_full = True
+        if not no_device:
+            threading.Thread(target=self._writer, daemon=True).start()
+            threading.Thread(target=self._supervise, daemon=True).start()
+            threading.Thread(target=self._poll_state, daemon=True).start()
+
+    def _frame_session(self):
+        return f"{self._host_id}:{self.session}"
+
+    def frame_status(self):
+        with self._q_lock:
+            return self._frame_status_locked()
+
+    def _frame_status_locked(self):
+        return {
+            "session": self._frame_session(),
+            "ready": self.status.get("device") == "up",
+            "accepted": self._frame_seq,
+            "pending": self._pending_frame[0] if self._pending_frame else None,
+            "completed": self._completed_frame,
+            "failed": self._failed_frame,
+            "need_full": self._need_full,
+        }
+
+    def submit_frame(self, payload, session=None, base=None):
+        with self._q_lock:
+            reason = None
+            kind = {1: "frame", 2: "patch", 4: "saver"}[payload[0]]
+            if kind != "saver" and session != self._frame_session():
+                reason = "session"
+            elif self._pending_frame:
+                reason = "busy"
+            elif kind == "patch" and (self._need_full or base != str(self._completed_frame)):
+                reason = "need-full"
+            elif not self._enqueue_locked(payload, self._frame_seq + 1):
+                reason = "queue" if self.status.get("device") == "up" else "device-down"
+            else:
+                self._frame_seq += 1
+                self._pending_frame = (self._frame_seq, kind)
+            return dict(self._frame_status_locked(), ok=reason is None, queued=reason is None,
+                        reason=reason)
+
+    def _fail_frame_locked(self):
+        if self._pending_frame:
+            self._failed_frame = self._pending_frame[0]
+        self._pending_frame = None
+        self._need_full = True
+
+    def _frame_result(self, proc, event):
+        with self._q_lock:
+            if self.proc is not proc or not self._pending_frame:
+                return
+            seq, kind = self._pending_frame
+            if event.get("event") != kind:
+                return
+            if event.get("ok") != 1:
+                self._fail_frame_locked()
+                return
+            self._completed_frame = seq
+            self._need_full = kind == "saver"
+            self._pending_frame = None
+
+    def _device_down(self, proc, **fields):
+        with self._q_lock:
+            if self.proc is proc:
+                self.status = dict(self.status, device="down", **fields)
+                self._fail_frame_locked()
+
+    def _write_next(self, item):
+        sess, payload, seq = item
+        with self._q_lock:
+            self._q_bytes -= len(payload)
+            proc = self.proc
+            if sess != self.session or (seq is not None and
+                    (not self._pending_frame or seq != self._pending_frame[0])):
+                return
+        if not proc or proc.poll() is not None or not proc.stdin:
+            self._device_down(proc)
+            return
+        try:
+            data = memoryview(payload)
+            while data:
+                written = proc.stdin.write(data)
+                if not written:
+                    raise BrokenPipeError("sidecar stdin closed")
+                data = data[written:]
+            proc.stdin.flush()
+        except (OSError, ValueError):
+            self._device_down(proc)
+            # A partial message cannot be resumed without corrupting the next command.
+            try:
+                proc.kill()
+            except OSError:
+                pass
 
     def _writer(self):
         while True:
-            sess, payload = self.q.get()
-            with self._q_lock:
-                self._q_bytes -= len(payload)
-            # 换了 sidecar 会话：旧会话的帧（尤其是相对上一帧的 patch）已经没意义
-            if sess != self.session:
-                continue
-            proc = self.proc
-            if not proc or proc.poll() is not None or not proc.stdin:
-                continue
-            try:
-                proc.stdin.write(payload)
-                proc.stdin.flush()
-            except (BrokenPipeError, OSError):
-                self.status = dict(self.status, device="down")
-            except Exception:
-                pass
-
-    def flush_pending(self):
-        """整帧是完整快照：入队前把还没发出去的旧 patch 全丢掉。
-        否则设备卡在 patch 重试里时，整帧要排在 3~4 条 patch 后面（每条可能 9 s），
-        屏上「等待连接」会拖很久。"""
-        with self._q_lock:
-            while True:
-                try:
-                    _sess, payload = self.q.get_nowait()
-                except queue.Empty:
-                    break
-                self._q_bytes -= len(payload)
+            self._write_next(self.q.get())
 
     def _spawn(self):
         # 同时只能有一个 sidecar 持有 USB：先确认旧的已经退出，否则 Windows 上两个句柄
@@ -712,7 +777,11 @@ class Device:
             except Exception:
                 pass
         self.spawned_at = time.time()
-        self.session += 1
+        with self._q_lock:
+            self.session += 1
+            self.status = dict(self.status, device="connecting")
+            self._fail_frame_locked()
+            self._completed_frame = None
         os.makedirs(CONF_DIR, exist_ok=True)
         err = open(SIDECAR_LOG, "ab")
         cmd = [SIDECAR]
@@ -771,6 +840,8 @@ class Device:
                 ev = json.loads(line)
             except Exception:
                 continue
+            if self.proc is not proc:
+                break
             name = ev.get("event")
             self.last_event = time.time()
             # 音频事件很多（上传时每块一条），不要把“最近事件”挤成 audio；
@@ -789,10 +860,11 @@ class Device:
             elif name == "features":
                 self.status = dict(self.status, features=ev)
             elif name == "lost":
-                self.status = dict(self.status, device="down", reason=ev.get("reason"))
+                self._device_down(proc, reason=ev.get("reason"))
             elif name == "exit":
-                self.status = dict(self.status, device="down")
-            elif name in ("frame", "patch"):
+                self._device_down(proc)
+            elif name in ("frame", "patch", "saver"):
+                self._frame_result(proc, ev)
                 extra = {"fw": ev["status"]} if "status" in ev else {}
                 self.status = dict(
                     self.status, last=name, wait_ms=ev.get("ms"), wire=ev.get("wire"), ok=ev.get("ok"),
@@ -816,9 +888,11 @@ class Device:
                 # 音频事件带自增 n，上传流程用它做同步；status 里保留最后一条供 UI 显示
                 self.status = dict(self.status, audio=ev, audio_n=ev.get("n"))
         proc.wait()
-        if self.proc is proc:
-            self.proc = None
-            self.status = dict(self.status, device="down")
+        with self._q_lock:
+            if self.proc is proc:
+                self.proc = None
+                self.status = dict(self.status, device="down")
+                self._fail_frame_locked()
 
     # ---- 亮度：记住用户选的值，不自己改 ----
     def _set_bright(self, value):
@@ -902,7 +976,7 @@ class Device:
                         backoff = min(backoff * 2, 5.0)
             elif time.time() - self.last_event > 10:
                 # 进程活着但 10 秒没有任何事件（正常保活 1.5s 一条）→ 链路已死，杀掉重启
-                self.status = dict(self.status, device="down", reason="stalled")
+                self._device_down(proc, reason="stalled")
                 proc.kill()
                 try:
                     proc.wait(timeout=5)
@@ -920,25 +994,23 @@ class Device:
     def reconnect(self):
         proc = self.proc
         if proc and proc.poll() is None:
+            self._device_down(proc)
             proc.kill()
         return True
 
-    def send(self, payload, timeout=0.5):
-        """入队即返回（不是「已写进 USB」）。队列满/设备不在线才返回 False。"""
-        if self.status.get("device") != "up":
-            return False
-        n = len(payload)
+    def send(self, payload):
         with self._q_lock:
-            if self.q.full() or self._q_bytes + n > self.Q_MAX_BYTES:
-                return False
-            self._q_bytes += n
-        try:
-            self.q.put_nowait((self.session, payload))
-            return True
-        except queue.Full:
-            with self._q_lock:
-                self._q_bytes -= n
+            return self._enqueue_locked(payload)
+
+    def _enqueue_locked(self, payload, seq=None):
+        if self.status.get("device") != "up" or self._q_bytes + len(payload) > self.Q_MAX_BYTES:
             return False
+        try:
+            self.q.put_nowait((self.session, payload, seq))
+        except queue.Full:
+            return False
+        self._q_bytes += len(payload)
+        return True
 
     def control(self, cmd, arg=0):
         return self.send(b"\x03" + bytes([cmd, arg]))
@@ -3167,6 +3239,8 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = url.path, urllib.parse.parse_qs(url.query)
         if path == "/api/layout":
             return self._send(200, load_layout())
+        if path == "/api/push/status":
+            return self._send(200, self.device.frame_status())
         if path == "/api/status":
             return self._send(200, dict(self.device.status, session=self.device.session, layout=load_layout(),
                                        sidecar=self.device.last, build=web_build(),
@@ -3322,12 +3396,11 @@ class Handler(BaseHTTPRequestHandler):
             body = self.rfile.read(n)
             if len(body) != n or len(body) != 800 * 1280 * 3:
                 return self._send(400, {"error": "frame must be %d bytes, got %d" % (800 * 1280 * 3, len(body))})
-            self.device.flush_pending()  # 整帧覆盖全屏，旧 patch 没有意义
-            ok = self.device.send(b"\x01" + body)
+            result = self.device.submit_frame(b"\x01" + body, self.headers.get("X-CS80-Session"))
             PUSH["at"] = time.time()
-            if ok:
+            if result["queued"]:
                 PUSH["n"] += 1
-            return self._send(200, {"ok": ok, "queued": ok})
+            return self._send(200, result)
         if url.path == "/api/patch":
             body = self.rfile.read(n)
             # 浏览器 reload / fetch 超时会在上传中途断开，rfile.read(n) 只拿到半截 body。
@@ -3340,11 +3413,12 @@ class Handler(BaseHTTPRequestHandler):
                     bad = True
             if bad:
                 return self._send(400, {"error": "bad patch body"})
-            ok = self.device.send(b"\x02" + body)
+            result = self.device.submit_frame(b"\x02" + body, self.headers.get("X-CS80-Session"),
+                                              self.headers.get("X-CS80-Base"))
             PUSH["at"] = time.time()
-            if ok:
+            if result["queued"]:
                 PUSH["n"] += 1
-            return self._send(200, {"ok": ok, "queued": ok})
+            return self._send(200, result)
         if url.path == "/api/device/pattern":
             # 把整屏刷成一种纯色：闪不闪、闪哪种颜色，就能把固件重绘 / 背光 PWM / 面板分开
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -3353,7 +3427,7 @@ class Handler(BaseHTTPRequestHandler):
                 rgb = parse_color(spec)
             except ValueError:
                 return self._send(400, {"error": "color 需要 #RRGGBB 或 %s" % "/".join(PATTERN_COLORS)})
-            ok = self.device.send(b"\x04" + solid_bgr565(rgb))
+            ok = self.device.submit_frame(b"\x04" + solid_bgr565(rgb))["queued"]
             return self._send(200, {"ok": ok, "color": spec})
         if url.path == "/api/pages/active":
             body = json.loads(self.rfile.read(n) or b"{}")
@@ -3486,19 +3560,7 @@ def main():
         time.sleep(0.12)
         _linux_cpu_percent()
     threading.Thread(target=_screen_watch, daemon=True).start()
-    device = (
-        Device()
-        if not args.no_device
-        else type("D", (), {"status": {"device": "none"}, "last": None, "session": 0,
-                            "user_brightness": None, "status_note": "no-device",
-                            "night_active": False, "night_value": None, "night_override": None,
-                            "bright_pref": None, "bright_expect": None,
-                            "send": lambda *a: False, "control": lambda *a: False,
-                            "flush_pending": lambda *a: None,
-                            "audio": lambda *a, **k: {"ok": False, "err": "no-device"},
-                            "upload_mp3": lambda *a, **k: {"ok": False, "err": "no-device"},
-                            "play_file": lambda *a, **k: {"ok": False, "err": "no-device"}})()
-    )
+    device = Device(no_device=args.no_device)
     Handler.device = device
     threading.Thread(target=_night_watch, args=(device,), daemon=True).start()
     global SAVER
