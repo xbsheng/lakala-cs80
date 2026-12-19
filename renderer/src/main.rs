@@ -83,8 +83,8 @@ fn main() -> Result<()> {
             other => { eprintln!("unknown arg: {other}"); i += 1; }
         }
     }
-    if !once && (wait_data || at.is_some() || font_file.is_some()) {
-        bail!("--wait-data, --at and --font-file require --once");
+    if (!once || push_enabled) && (wait_data || at.is_some() || font_file.is_some()) {
+        bail!("--wait-data, --at and --font-file require --once without --push");
     }
     if let Some(at) = at {
         clock::freeze(at.to_utc());
@@ -126,7 +126,7 @@ fn main() -> Result<()> {
         render_page(
             &mut surface, page, &values, &fonts, &theme, &mut assets,
         );
-        if notifier.visible() {
+        if !push_enabled && notifier.visible() {
             let mut canvas = Canvas2D::new(surface.canvas(), &fonts);
             notifier.draw_held(&mut canvas, &theme, &mut assets);
         }

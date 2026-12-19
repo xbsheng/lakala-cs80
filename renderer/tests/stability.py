@@ -30,6 +30,7 @@ TILE_W, TILE_H = 32, 16
 TILE_ROW = TILE_W * 2
 TILE_BYTES = TILE_ROW * TILE_H
 POST_DELAY, ACK_DELAY = 0.120, 0.180
+CLAIM_WAIT = 0.250
 OUTAGE = 3.0  # More than one layout/screensaver poll (2 s).
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
@@ -84,8 +85,10 @@ def apply_patch(frame, body):
 class Device:
     """One outstanding frame. Apply it at the simulated ACK, never at POST return."""
 
-    def __init__(self):
-        self.lock = threading.Lock()
+    def __init__(self, ack_wait):
+        self.lock = threading.Condition()
+        self.ack_wait = ack_wait
+        self.blocking_claims = 0
         self.active = "animation"
         self.online = True
         self.saver = False
@@ -115,8 +118,20 @@ class Device:
     def status(self, queued=False):
         return {"session": str(self.session), "ready": self.online, "accepted": self.seq,
                 "pending": self.pending[0] if self.pending else None, "completed": self.completed,
-                "need_full": self.need_full, "lease": None if self.saver else str(self.lease),
-                "queued": queued}
+                "need_full": self.need_full, "lease": str(self.lease) if self.online and not self.saver else None,
+                "queued": queued, "ack_wait": self.ack_wait and self.online and not self.saver}
+
+    def claim(self, wait_seq, now):
+        if wait_seq is not None:
+            assert self.ack_wait, "renderer requested ACK waiting from a polling-only host"
+            pending = self.pending
+            if pending and wait_seq == str(pending[0]) and self.online and not self.saver:
+                self.blocking_claims += 1
+                lease = self.lease
+                self.lock.wait_for(lambda: self.pending is not pending or self.lease != lease,
+                                   timeout=min(CLAIM_WAIT, pending[1] - now))
+                self.advance(time.monotonic())
+        return self.status()
 
     def submit(self, path, headers, body, now):
         assert self.online and not self.saver, "renderer posted during outage or screensaver"
@@ -146,6 +161,7 @@ class Device:
             self.dropped += 1
         else:
             self.saver = True
+        self.lock.notify_all()
 
 
 class StabilityHost(Host):
@@ -166,14 +182,15 @@ class StabilityHost(Host):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         device = self.server.device
-        now = time.monotonic()
         with device.lock:
+            now = time.monotonic()
             device.advance(now)
             if self.path == "/api/push/claim":
                 assert self.headers["X-CS80-Source"] == "rust"
-                value = device.status()
+                value = device.claim(self.headers.get("X-CS80-Wait-Ack"), now)
             else:
                 assert self.path in ("/api/frame", "/api/patch"), self.path
+                assert "X-CS80-Wait-Ack" not in self.headers
                 value = device.submit(self.path, self.headers, body, now)
         if value["queued"]:
             time.sleep(max(0, now + POST_DELAY - time.monotonic()))
@@ -205,7 +222,7 @@ def preview_client(base, page, stop, expected):
     return ok
 
 
-def golden(binary, host, directory):
+def golden(binary, host, directory, env):
     result = {}
     for page in ("reference", "disconnect", "saver", "final"):
         fixture = directory / "layout.json"
@@ -213,7 +230,7 @@ def golden(binary, host, directory):
         output = directory / "golden.png"
         subprocess.run([binary, "--host", host, "--layout", str(fixture), "--once",
                         "--out", str(output), "--notify-sound", "off"],
-                       check=True, timeout=20, stdout=subprocess.DEVNULL)
+                       check=True, timeout=20, stdout=subprocess.DEVNULL, env=env)
         png = output.read_bytes()
         with Image.open(BytesIO(png)) as image:
             assert image.size == (WIDTH, HEIGHT)
@@ -386,6 +403,10 @@ class Run:
         effective_fps = self.animation_frames / self.animation_time
         render_hz = self.animation_renders / self.animation_time
         assert min(preview_reads) > 0 and self.device.dropped == 1
+        if self.device.ack_wait:
+            assert self.device.blocking_claims > len(observed) / 2, "renderer mostly polled for ACKs"
+        else:
+            assert self.device.blocking_claims == 0, "polling-only host waited for an ACK"
         assert self.device.seq == self.device.completed and self.device.frame == self.expected["final"][1]
         assert frame_counts["/api/patch"] > frame_counts["/api/frame"] > 0
         assert 0 < caches["data_cache_entries"] <= 128 and 0 < caches["preview_cache_pages"] <= 8
@@ -398,6 +419,7 @@ class Run:
                 "animation_s": round(self.animation_time, 2), "render_hz": round(render_hz, 3),
                 "effective_fps": round(effective_fps, 3), "changed_animation_frames": self.animation_frames,
                 "confirmed_paths": dict(frame_counts), "dropped_in_flight": self.device.dropped,
+                "blocking_claims": self.device.blocking_claims,
                 "preview_200_by_client": preview_reads, "cache_peaks": caches,
                 "rss_mib_peak_sampled": max(s["rss_mib"] for s in self.resources),
                 "threads_peak_sampled": max(s["threads"] for s in self.resources),
@@ -408,24 +430,25 @@ class Run:
                 "buffer_bytes_requested": sum(self.stages["buffer_bytes"])}
 
 
-def run(binary, seconds, sample_seconds):
+def run(binary, seconds, sample_seconds, ack_wait):
     emit({"mode": "simulated_loopback", "animation_target_hz": 10, "animation_target_s": seconds,
-          "post_ms": POST_DELAY * 1000, "ack_ms_after_post": ACK_DELAY * 1000})
+          "post_ms": POST_DELAY * 1000, "ack_ms_after_post": ACK_DELAY * 1000, "ack_wait": ack_wait})
     with LoopbackServer(("127.0.0.1", 0), StabilityHost) as server, tempfile.TemporaryDirectory() as tmp:
-        server.device = Device()
+        server.device = Device(ack_wait)
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
         host = f"http://127.0.0.1:{server.server_port}"
         directory = Path(tmp)
         try:
-            expected = golden(binary, host, directory)
+            env = os.environ.copy()
+            env.pop("CS80_NOTIFY_DEMO", None)
+            expected = golden(binary, host, directory, env)
             with socket.socket() as sock:
                 sock.bind(("127.0.0.1", 0))
                 port = sock.getsockname()[1]
             preview = f"http://127.0.0.1:{port}"
             log_path = directory / "renderer.log"
-            env = {**os.environ, "CS80_RENDER_PERF": "1"}
-            env.pop("CS80_NOTIFY_DEMO", None)
+            env["CS80_RENDER_PERF"] = "1"
             with log_path.open("w") as output, log_path.open() as log:
                 process = subprocess.Popen([binary, "--host", host, "--push", "--fps", "10",
                                             "--preview-bind", "127.0.0.1", "--preview-port", str(port),
@@ -479,8 +502,9 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=lambda path: str(Path(path).resolve()))
     parser.add_argument("--seconds", type=float, default=1800, help="total seconds of measured animation")
     parser.add_argument("--sample-seconds", type=float, default=60)
+    parser.add_argument("--legacy-poll", action="store_true", help="simulate a host without ACK waiting")
     args = parser.parse_args()
     if not (math.isfinite(args.seconds) and args.seconds >= 9 and
             math.isfinite(args.sample_seconds) and 1 <= args.sample_seconds <= args.seconds / 2):
         parser.error("require at least 9 seconds of animation and a sample period from 1 to half the run")
-    run(args.binary, args.seconds, args.sample_seconds)
+    run(args.binary, args.seconds, args.sample_seconds, ack_wait=not args.legacy_poll)

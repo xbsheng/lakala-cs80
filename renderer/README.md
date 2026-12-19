@@ -367,7 +367,7 @@ curl -fL https://raw.githubusercontent.com/notofonts/noto-cjk/523d033d6cb47f4a80
 
 入口构建并运行 Rust、Python Host、Node 编辑器及预览 HTTP 回归。模拟用例覆盖断线后重建整帧、屏保退出推屏归属与布局往返。截图使用 loopback 临时端口、固定合成行情及资讯、固定上海时间，以及同一份经 SHA-256 校验的 [Noto CJK 字体](https://github.com/notofonts/noto-cjk/releases/tag/Sans2.004)。Chromium 等待字体与数据缓存就绪，调用编辑器绘制和 `Pusher.compose`。股票页使用旧版 Canvas 自定义页与对应 Rust 页。Skia 请求页面数据的期间，测试服务器会暂扣响应，以验证冷启动等待。
 
-`--once --wait-data` 最多等待 10 秒，让活动页的初次取数结束后再写 PNG。已返回的空数据或错误会按组件规则绘制，仍加载超时则退出失败。`--at` 接受 RFC 3339 时间，`TZ` 决定本地时间显示。`--font-file` 为单帧截图指定两个字体角色使用的同一文件。`CS80_NOTIFY_DEMO=1` 在单帧截图中取通知的静止停留帧。
+`--once --wait-data` 最多等待 10 秒，让活动页的初次取数结束后再写 PNG。已返回的空数据或错误会按组件规则绘制，仍加载超时则退出失败。`--at` 接受 RFC 3339 时间，`TZ` 决定本地时间显示。`--font-file` 为单帧截图指定两个字体角色使用的同一文件。这三个选项限定于无推屏的 `--once` 模式。`CS80_NOTIFY_DEMO=1` 在无推屏的单帧截图中取通知的静止停留帧。
 
 输出包含各引擎的 800×1280 PNG、放大四倍的 RGB 绝对差异图和 `report.json`。逐区域检测平均绝对 RGB 误差和任一通道差值超过 24 的像素占比。1.5 px 模糊降低抗锯齿差异。固定字体下，Skia 的 34 px 便签正文比 Canvas 低 10 px，正文区域以这个固定偏移量比较，原始差异图保留偏移。内容区域检查前景笔画，空白区域检查漏绘到边界之外的像素。Canvas 与 Skia 比对通知下方的页面，通知本身用 Skia 的有、无横幅截图验证覆盖范围和文字。容差超限使入口退出失败。
 

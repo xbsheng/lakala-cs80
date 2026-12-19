@@ -336,6 +336,15 @@ def screenshots(binary, font, directory):
         raise AssertionError("\n".join(failures))
 
 
+def check_snapshot_flags(binary, font):
+    for mode in ([], ["--once", "--push"]):
+        for flag in (["--wait-data"], ["--at", AT], ["--font-file", font]):
+            result = subprocess.run([binary, "--host", "http://127.0.0.1:0", *mode, *flag],
+                                    capture_output=True, text=True, timeout=5)
+            if result.returncode == 0 or "require --once without --push" not in result.stderr:
+                raise AssertionError(f"snapshot option {flag[0]} accepted with mode {mode}: {result.stderr}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--font", required=True, type=Path, help="pinned NotoSansCJKsc-Regular.otf")
@@ -350,6 +359,7 @@ def main():
     subprocess.run([sys.executable, "-m", "unittest", "discover", "-s", "panel"], cwd=ROOT, check=True)
     subprocess.run(["node", "--test", *sorted((ROOT / "panel").glob("test_*.mjs"))], cwd=ROOT, check=True)
     subprocess.run([sys.executable, TESTS / "preview_http.py", binary], cwd=ROOT, check=True)
+    check_snapshot_flags(binary, args.font.resolve())
     screenshots(binary, args.font.resolve(), args.out.resolve())
 
 
