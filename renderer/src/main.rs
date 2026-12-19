@@ -135,6 +135,7 @@ fn main() -> Result<()> {
     let frame_time = Duration::from_secs_f32(1.0 / fps.max(0.2));
     let mut next_control = Instant::now();
     let mut next_clock = next_control;
+    let mut next_cache_sample = perf::start();
     let mut last_frame = None;
     let mut values = Vec::new();
     let mut layout_generation = 0;
@@ -148,6 +149,13 @@ fn main() -> Result<()> {
         let poll_control = started >= next_control;
         if poll_control {
             next_control = started + CONTROL_POLL;
+            if next_cache_sample.is_some_and(|at| started >= at) {
+                next_cache_sample = Some(started + Duration::from_secs(1));
+                data.report_cache();
+                if let Some(state) = &preview {
+                    state.lock().unwrap().report_cache();
+                }
+            }
             if watch_layout {
                 if let Some(value) = data.layout_snapshot().filter(|value| value != &last_layout) {
                     match serde_json::from_value::<Layout>(value.clone()) {
