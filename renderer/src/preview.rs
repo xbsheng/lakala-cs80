@@ -33,7 +33,7 @@ fn query(url: &str, key: &str) -> Option<String> {
     None
 }
 
-pub fn start(addr: &str) -> Option<Preview> {
+pub fn start(addr: &str, push_enabled: bool) -> Option<Preview> {
     let server = match Server::http(addr) {
         Ok(s) => s,
         Err(e) => {
@@ -85,8 +85,13 @@ pub fn start(addr: &str) -> Option<Preview> {
                 }
                 "/health" => {
                     let ready = shared.lock().map(|v| !v.is_empty()).unwrap_or(false);
-                    let body = format!("{{\"ok\":true,\"frame\":\"{}\"}}", if ready { "ready" } else { "pending" });
-                    let mut resp = Response::from_string(body);
+                    let body = serde_json::json!({
+                        "ok": true,
+                        "frame": if ready { "ready" } else { "pending" },
+                        "push_enabled": push_enabled,
+                    });
+                    let mut resp = Response::from_string(body.to_string());
+                    resp.add_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                     for h in cors() { resp.add_header(h); }
                     let _ = request.respond(resp);
                 }

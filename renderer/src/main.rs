@@ -100,15 +100,15 @@ fn main() -> Result<()> {
         println!("wrote {out} ({} bytes)", png.len());
         if push_enabled {
             let mut p = Push::new(&host);
-            let ok = p.push(&mut surface);
-            println!("push: {ok}");
+            let ok = p.push_once(&mut surface);
+            println!("push confirmed: {ok}");
         }
         return Ok(());
     }
 
     let preview = if preview_port > 0 {
         let addr = format!("{preview_bind}:{preview_port}");
-        let p = preview::start(&addr);
+        let p = preview::start(&addr, push_enabled);
         if p.is_some() {
             println!("preview: http://{addr}/preview.png");
         }
@@ -128,7 +128,6 @@ fn main() -> Result<()> {
 
     let mut last_layout = serde_json::to_string(&layout)?;
     let mut last_poll = Instant::now();
-    let mut saver_playing = false;
     let mut last_preview_at = Instant::now() - Duration::from_secs(1);
     let mut last_preview_page_at = Instant::now() - Duration::from_secs(1);
     let mut last_preview_page_id: Option<String> = None;
@@ -175,11 +174,7 @@ fn main() -> Result<()> {
             }
         }
 
-        let playing_now = data.screensaver_playing();
-        if saver_playing && !playing_now {
-            if let Some(p) = &mut pusher { p.reset(); }
-        }
-        saver_playing = playing_now;
+        let saver_playing = data.screensaver_playing();
 
         let active_id = layout.active_page().map(|p| p.id.clone()).unwrap_or_default();
         let surface = match layout.active_page() {
@@ -235,9 +230,7 @@ fn main() -> Result<()> {
         }
 
         if let Some(p) = &mut pusher {
-            if !saver_playing {
-                p.push(&mut surface);
-            }
+            p.push(&mut surface);
         }
         thread::sleep(frame_time.saturating_sub(started.elapsed()));
     }
