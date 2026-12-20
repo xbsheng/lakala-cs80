@@ -15,10 +15,12 @@ import time
 from urllib.error import URLError
 from urllib.request import urlopen
 
+CACHE_COUNTERS = ("data_cache_entries", "preview_cache_pages", "preview_cache_bytes")
+
 
 class LoopbackServer(ThreadingHTTPServer):
-    def __init__(self, address):
-        super().__init__(address, Host)
+    def __init__(self, address, handler=None):
+        super().__init__(address, handler or Host)
         self.fixture_errors = []
 
     def handle_error(self, request, client_address):
@@ -192,7 +194,7 @@ def run(binary, animated, preview, seconds, post_delay, ack_delay):
                 f"p{p}": sorted(values)[math.ceil(len(values) * p / 100) - 1]
                 for p in (50, 95, 99)
             }}
-            for stage, values in samples.items() if values
+            for stage, values in samples.items() if values and stage not in CACHE_COUNTERS
         },
     }
 

@@ -11,6 +11,12 @@ pub fn start() -> Option<Instant> {
     ENABLED.load(Relaxed).then(Instant::now)
 }
 
+pub fn count(name: &str, value: usize) {
+    if ENABLED.load(Relaxed) {
+        println!("perf {name} {value}");
+    }
+}
+
 pub fn elapsed(stage: &str, start: Option<Instant>) {
     if let Some(start) = start {
         if ENABLED.load(Relaxed) {
@@ -21,7 +27,5 @@ pub fn elapsed(stage: &str, start: Option<Instant>) {
 
 // Requested capacity at explicit pixel and wire-buffer allocations.
 pub fn buffer(bytes: usize) {
-    if ENABLED.load(Relaxed) {
-        println!("perf buffer_bytes {bytes}");
-    }
+    count("buffer_bytes", bytes);
 }

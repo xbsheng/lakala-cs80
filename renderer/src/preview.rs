@@ -75,6 +75,14 @@ impl Preview {
         self.generation
     }
 
+    pub fn report_cache(&self) {
+        let frames = self.active_frame.iter().chain(
+            self.requested.iter().filter_map(|page| page.frame.as_ref()),
+        );
+        perf::count("preview_cache_pages", self.requested.len());
+        perf::count("preview_cache_bytes", frames.map(|frame| frame.png.len()).sum());
+    }
+
     pub fn active_live(&self, now: Instant) -> bool {
         self.active_frame.is_none()
             || self.active_seen.is_some_and(|seen| now.duration_since(seen) < LEASE)

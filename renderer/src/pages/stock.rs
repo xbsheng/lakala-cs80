@@ -1,4 +1,3 @@
-use chrono::Local;
 use serde_json::Value;
 use skia_safe::Rect;
 
@@ -36,7 +35,7 @@ impl RustPage for StockPage {
         c.set_align(Align::Right);
         c.set_font(18.0, 400, true);
         c.set_fill(t.fg3);
-        c.fill_text(&Local::now().format("%H:%M:%S").to_string(), w - pad, pad);
+        c.fill_text(&crate::clock::local().format("%H:%M:%S").to_string(), w - pad, pad);
 
         let Some(items) = data.get("items").and_then(Value::as_array) else {
             c.set_align(Align::Left);

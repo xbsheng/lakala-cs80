@@ -61,14 +61,14 @@ pub fn card(
     }
 }
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use chrono::{Datelike, Local, TimeZone, Timelike, Utc};
 use serde_json::Value;
 
 use crate::canvas::Baseline as CBaseline;
 
 pub fn now_ms() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
+    crate::clock::utc().timestamp_millis()
 }
 
 pub fn bar(c: &mut Canvas2D, x: f32, y: f32, w: f32, h: f32, frac: f32, color: Color, t: &Theme) {
@@ -181,7 +181,7 @@ pub fn fresh_stamp_stock(d: &Value, polling: bool) -> Option<(String, Color)> {
         return Some(("更新失败·重取中".into(), Color::from_rgb(0xfa, 0xbe, 0x46)));
     }
     let at = Local.timestamp_millis_opt(ms).single()?;
-    let today = Local::now().date_naive() == at.date_naive();
+    let today = crate::clock::local().date_naive() == at.date_naive();
     if today {
         Some((format!("{}更新", at.format("%H:%M")), Color::TRANSPARENT))
     } else {
@@ -199,14 +199,14 @@ fn in_window(m: i32, a: i32, b: i32) -> bool {
 }
 
 pub fn stock_session() -> StockSession {
-    let cn = Utc::now().with_timezone(&chrono_tz::Asia::Shanghai);
+    let cn = crate::clock::utc().with_timezone(&chrono_tz::Asia::Shanghai);
     let cn_day = cn.weekday().num_days_from_sunday() as i32;
     let cn_min = cn.hour() as i32 * 60 + cn.minute() as i32;
     // A 股 9:15 开始集合竞价，15:00 收盘
     if (1..=5).contains(&cn_day) && in_window(cn_min, 555, 900) {
         return StockSession { id: "cn", label: "自选股" };
     }
-    let us = Utc::now().with_timezone(&chrono_tz::America::New_York);
+    let us = crate::clock::utc().with_timezone(&chrono_tz::America::New_York);
     let us_day = us.weekday().num_days_from_sunday() as i32;
     let us_min = us.hour() as i32 * 60 + us.minute() as i32;
     if (1..=5).contains(&us_day) && in_window(us_min, 570, 960) {
@@ -216,7 +216,7 @@ pub fn stock_session() -> StockSession {
 }
 
 fn cn_lunch_remaining() -> Option<Duration> {
-    let cn = Utc::now().with_timezone(&chrono_tz::Asia::Shanghai);
+    let cn = crate::clock::utc().with_timezone(&chrono_tz::Asia::Shanghai);
     let day = cn.weekday().num_days_from_sunday() as i32;
     let min = cn.hour() as i32 * 60 + cn.minute() as i32;
     if (1..=5).contains(&day) && (690..780).contains(&min) {
@@ -292,7 +292,7 @@ pub fn ago(iso: &str) -> String {
     let Ok(t) = chrono::DateTime::parse_from_rfc3339(iso) else {
         return String::new();
     };
-    let mins = (Utc::now().signed_duration_since(t.with_timezone(&Utc)).num_minutes()).max(0);
+    let mins = (crate::clock::utc().signed_duration_since(t.with_timezone(&Utc)).num_minutes()).max(0);
     if mins < 60 {
         format!("{mins}m ago")
     } else if mins < 1440 {

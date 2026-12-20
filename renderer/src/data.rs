@@ -126,6 +126,11 @@ impl DataStore {
         self.updated.swap(false, Ordering::Relaxed)
     }
 
+    pub fn report_cache(&self) {
+        let entries = self.requests.0.lock().unwrap().entries.len();
+        crate::perf::count("data_cache_entries", entries);
+    }
+
     /// 只在启动时阻塞一次；运行中轮询走 `layout_snapshot`。
     pub fn layout(&self) -> anyhow::Result<Value> {
         let agent = ureq::AgentBuilder::new()

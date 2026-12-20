@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use chrono::{Datelike, Local, Timelike};
+use chrono::{Datelike, Timelike};
 use serde_json::Value;
 use skia_safe::{Color, Rect};
 
@@ -23,7 +23,7 @@ pub fn needs(cfg: &Value) -> Vec<Need> {
 }
 
 pub fn draw(c: &mut Canvas2D, r: Rect, cfg: &Value, data: &Value, t: &Theme) {
-    let now = Local::now();
+    let now = crate::clock::local();
     let pad = (r.width() * 0.02).max(8.0);
     let title = cfg.get("title").and_then(Value::as_str).unwrap_or("");
     let show_title = !title.is_empty();
