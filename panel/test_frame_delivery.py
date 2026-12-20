@@ -253,6 +253,57 @@ class OwnershipTests(unittest.TestCase):
                 server.shutdown()
                 thread.join()
 
+    def test_http_rust_claim_waits_for_ack_or_saver_handoff(self):
+        handler = type("TestHandler", (Handler,), {"device": self.device})
+        with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server, ThreadPoolExecutor() as pool:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+
+            def wait_claim(seq):
+                client = http.client.HTTPConnection(*server.server_address, timeout=2)
+                try:
+                    client.request("POST", "/api/push/claim", headers={
+                        "X-CS80-Source": "rust", "X-CS80-Client": "rust",
+                        "X-CS80-Wait-Ack": str(seq),
+                    })
+                    response = client.getresponse()
+                    self.assertEqual(response.status, 200)
+                    return json.load(response)
+                finally:
+                    client.close()
+
+            try:
+                for event in ("ack", "saver"):
+                    with self.subTest(event=event):
+                        rust = self.device.claim_source("rust", "rust")
+                        seq = self.with_claim(rust)["accepted"]
+                        self.device._write_next()
+                        waiting = threading.Event()
+                        cond_wait = self.device._q_lock.wait
+
+                        def signal_wait(timeout):
+                            waiting.set()
+                            return cond_wait(timeout)
+
+                        with patch.object(self.device._q_lock, "wait", side_effect=signal_wait):
+                            response = pool.submit(wait_claim, seq)
+                            self.assertTrue(waiting.wait(2))
+                            self.assertFalse(response.done())
+                            if event == "ack":
+                                self.device._sidecar_event(self.sidecar, {"event": "frame", "ok": 1})
+                                result = response.result(2)
+                                self.assertEqual(result["completed"], seq)
+                                self.assertEqual(result["lease"], rust["lease"])
+                                self.assertIsNone(result["pending"])
+                            else:
+                                self.device.start_saver()
+                                result = response.result(2)
+                                self.assertIsNone(result["lease"])
+                                self.assertEqual(result["pending"], seq)
+            finally:
+                server.shutdown()
+                thread.join()
+
     def test_rust_preempts_browser_and_drains_an_in_flight_frame(self):
         browser = self.device.claim_source("browser", "browser")
         old = self.with_claim(browser)

@@ -29,8 +29,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from collections import deque
-from concurrent.futures import ThreadPoolExecutor
+from collections import OrderedDict, deque
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError as FutureTimeout
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -708,6 +708,7 @@ class Device:
         self._source_deadline = 0.0
         self._source_epoch = 0
         self._saver_token = None
+        self._ack_waiting = False
         if not no_device:
             threading.Thread(target=self._writer, daemon=True).start()
             threading.Thread(target=self._supervise, daemon=True).start()
@@ -724,6 +725,7 @@ class Device:
         self._need_full = True
         if self._pending_frame and not self._pending_frame.started:
             self._fail_frame_locked()
+        self._q_lock.notify_all()
 
     def _expire_source_locked(self, now):
         if self._source and now >= self._source_deadline:
@@ -731,7 +733,7 @@ class Device:
             if not self._saver_token:
                 self._switch_source_locked()
 
-    def claim_source(self, source, source_id):
+    def claim_source(self, source, source_id, wait_seq=None):
         with self._q_lock:
             if self.status.get("device") == "none":
                 return dict(self._frame_status_locked(), lease=None)
@@ -747,7 +749,21 @@ class Device:
             if owns:
                 self._source_deadline = now + self.SOURCE_TTL
             lease = self._lease_locked() if owns and not self._saver_token else None
-            return dict(self._frame_status_locked(), lease=lease)
+            may_wait = bool(lease and source == "rust" and not self._ack_waiting)
+            pending = self._pending_frame
+            if may_wait and pending and pending.seq == wait_seq:
+                epoch = self._source_epoch
+                self._ack_waiting = True
+                try:
+                    self._q_lock.wait_for(
+                        lambda: self._pending_frame is not pending or self._source_epoch != epoch,
+                        timeout=0.25,
+                    )
+                finally:
+                    self._ack_waiting = False
+                if self._source_epoch != epoch or self.status.get("device") == "none":
+                    lease = None
+            return dict(self._frame_status_locked(), lease=lease, ack_wait=may_wait)
 
     def start_saver(self):
         with self._q_lock:
@@ -1378,33 +1394,75 @@ def tts_mp3(text, voice="", rate=0):
 
 # ---------------- 数据源 ----------------
 class Cache:
-    def __init__(self):
+    def __init__(self, max_entries=128, max_inflight=4, wait=5, retry=2):
         self.lock = threading.Lock()
-        self.items = {}
+        self.items = OrderedDict()
+        self.inflight = {}
+        self.max_entries = max_entries
+        self.max_inflight = max_inflight
+        self.wait = wait
+        self.retry = retry
+        self.waiters = threading.BoundedSemaphore(max_inflight * 2)
+
+    @staticmethod
+    def _stale(hit, error):
+        if hit and "fetchedAt" in hit[2]:
+            return dict(hit[2], stale=True)
+        return {"error": str(error), "stale": True}
 
     def get(self, key, ttl, fn):
-        now = time.time()
         with self.lock:
             hit = self.items.get(key)
-            if hit and now - hit[0] < ttl:
-                return hit[1]
+            if hit:
+                self.items.move_to_end(key)
+                completed, failed, value = hit
+                if time.monotonic() - completed < (min(ttl, self.retry) if failed else ttl):
+                    return value
+            future = self.inflight.get(key)
+            leader = future is None
+            if leader:
+                if len(self.inflight) >= self.max_inflight:
+                    return self._stale(hit, "取数繁忙")
+                future = self.inflight[key] = Future()
+
+        if not leader:
+            if not self.waiters.acquire(blocking=False):
+                return self._stale(hit, "取数繁忙")
+            try:
+                return future.result(timeout=self.wait)
+            except FutureTimeout:
+                return self._stale(hit, "等待取数超时")
+            finally:
+                self.waiters.release()
+
         try:
-            val = fn()
-        except Exception as exc:  # 抓不到就把上次的值顶上去（标 stale），别让屏清空
-            with self.lock:
-                hit = self.items.get(key)
-            if hit and isinstance(hit[1], dict):
-                return dict(hit[1], stale=True, fetchedAt=int(hit[0] * 1000))
-            return {"error": str(exc), "stale": True}
+            value = dict(fn())
+            failed = value.get("stale") is True
+            if not failed:
+                value.setdefault("fetchedAt", time.time_ns() // 1_000_000)
+                value.setdefault("stale", False)
+            elif "fetchedAt" not in value and hit and "fetchedAt" in hit[2]:
+                value = self._stale(hit, value.get("error", "取数失败"))
+        except Exception as exc:
+            failed = True
+            value = self._stale(hit, exc)
+
         with self.lock:
-            self.items[key] = (now, val)
-        # fetchedAt：前端据此显示「xx:xx 更新」；毫秒时间戳，和 JS Date.now() 同一口径
-        if isinstance(val, dict):
-            return dict(val, fetchedAt=int(now * 1000), stale=False)
-        return val
+            self.items[key] = (time.monotonic(), failed, value)
+            self.items.move_to_end(key)
+            if len(self.items) > self.max_entries:
+                self.items.popitem(last=False)
+            future.set_result(value)
+            del self.inflight[key]
+        return value
 
 
+# 各层控制并发并共用相同请求，避免嵌套取数占满父请求自己的槽位。
 CACHE = Cache()
+LOCAL_CACHE = Cache(max_entries=64, max_inflight=2)
+SOURCE_CACHE = Cache(max_inflight=8)
+NEWS_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="cs80-news")
+HA_POOL = ThreadPoolExecutor(max_workers=8, thread_name_prefix="cs80-ha")
 
 
 def http_json(url, headers=None, timeout=6):
@@ -1927,51 +1985,43 @@ def _pf_range(q):
     return q
 
 
-# 每只股票最后一次成功的结果：(时间, item)。行情接口偶发空数据/超时时用它顶一下，
-# 免得组件上一秒还有分时、下一秒就变成「无分时」。
-_PF_LAST = {}
 PF_KEEP = 1800  # 秒：超过这个时间的旧分时不再复用（避免拿昨天的曲线当今天）
 
 
-def _pf_item(sym):
-    prev = _PF_LAST.get(sym)
+def _stock_quote(sym):
+    q = stock(sym)
     try:
-        q = stock(sym)
-        try:
-            price = float(q.get("price") or 0)
-        except (TypeError, ValueError):
-            price = 0.0
-        if price <= 0:  # 空快照/盘前无报价（接口抽风）当失败处理
-            raise RuntimeError("空快照")
-    except Exception:
-        if prev:
-            return dict(prev[1], stale=True)
-        return {"symbol": sym, "error": "行情获取失败", "stale": True}
-    try:
-        m = minute(sym)
-        q["points"] = m["points"]
-        q["preClose"] = m.get("preClose")
-    except Exception:
-        # 分时拿不到就沿用上一份（有 & 不太旧），至少别让曲线整块消失
-        stale = False
-        if prev and prev[1].get("points") and time.time() - prev[0] < PF_KEEP:
-            q["points"] = prev[1]["points"]
-            q["preClose"] = prev[1].get("preClose", q.get("prev"))
-            stale = True
-        else:
-            q["points"] = []
-            q["preClose"] = q.get("preClose") or q.get("prev")
-        q["stale"] = stale
-    _pf_range(q)
-    _PF_LAST[sym] = (time.time(), q)
+        price = float(q.get("price") or 0)
+    except (TypeError, ValueError):
+        price = 0.0
+    if price <= 0:
+        raise RuntimeError("空快照")
     return q
+
+
+def _pf_item(sym):
+    q = SOURCE_CACHE.get("st:" + sym, 10, lambda: _stock_quote(sym))
+    if "fetchedAt" not in q:
+        return {"symbol": sym, "error": "行情获取失败", "stale": True}
+    m = SOURCE_CACHE.get("mi:" + sym, 10, lambda: minute(sym))
+    # 失败时沿用有时间戳的旧分时，超过保留期则只画报价。
+    if m.get("points") and (not m["stale"] or time.time() - m["fetchedAt"] / 1000 < PF_KEEP):
+        q = dict(q, points=m["points"], preClose=m.get("preClose"),
+                 fetchedAt=min(q["fetchedAt"], m["fetchedAt"]),
+                 stale=q["stale"] or m["stale"])
+    else:
+        q = dict(q, points=[], preClose=q.get("preClose") or q.get("prev"))
+    return _pf_range(q)
 
 
 def portfolio(symbols):
     """自选股：一次给「快照 + 分时」，给自定义页面和股票组件用"""
     items = [_pf_item(sym) for sym in [x.strip() for x in str(symbols).split(",") if x.strip()][:8]]
-    return {"items": items, "source": "mixed",
-            "stale": any(it.get("stale") for it in items)}
+    out = {"items": items, "source": "mixed", "stale": any(it.get("stale") for it in items)}
+    stamps = [it["fetchedAt"] for it in items if "fetchedAt" in it]
+    if stamps:
+        out["fetchedAt"] = min(stamps)
+    return out
 
 
 # ---------- 行情补充源（加密 / GitHub）----------
@@ -2131,10 +2181,16 @@ def _date(s):
 def holidays(today=None):
     today = today or datetime.date.today()
     days = []
+    stamps = []
+    fresh = False
     for y in (today.year, today.year + 1):
-        val = CACHE.get("hol:%d" % y, 43200, lambda y=y: _holiday_year(y))
-        if isinstance(val, list):
-            days += val
+        val = SOURCE_CACHE.get("hol:%d" % y, 43200, lambda: {"days": _holiday_year(y)})
+        if "fetchedAt" in val:
+            days += val["days"]
+            stamps.append(val["fetchedAt"])
+            fresh |= not val["stale"]
+    if not stamps:
+        raise RuntimeError("假期数据获取失败")
 
     blocks = []
     for date_s, name in sorted(days):
@@ -2154,7 +2210,8 @@ def holidays(today=None):
                         left=max(0, (end - today).days + 1),
                         ongoing=start <= today <= end))
     out.sort(key=lambda x: x["start"])
-    return {"next": out[0] if out else None, "upcoming": out[:8], "today": today.isoformat()}
+    return {"next": out[0] if out else None, "upcoming": out[:8], "today": today.isoformat(),
+            "fetchedAt": min(stamps), "stale": not fresh}
 
 
 NEWS = {
@@ -2174,30 +2231,24 @@ NEWS = {
 
 
 def _news_one(sid):
-    fn = NEWS.get(sid)
-    if not fn:
-        return None
-    return CACHE.get("news:" + sid, 180, fn)
+    return SOURCE_CACHE.get("news:" + sid, 180, lambda: {"items": NEWS[sid]()})
 
 
 def news(sources):
-    """{sourceId: [{title, hot}]}，只抓请求里点名的几个源；有源回退到旧值就标 stale。
+    """{sourceId: [{title, hot}]}，只抓请求里点名的几个源；各源保留自己的时间戳。
     多个源并发抓（最慢一个决定总耗时），别让前端为 12 个源等半分钟。"""
     ids = [s.strip() for s in str(sources).split(",") if s.strip()][:16]
-    ids = [sid for sid in ids if sid in NEWS]
-    out, failed = {}, 0
-    if ids:
-        with ThreadPoolExecutor(max_workers=min(8, len(ids))) as pool:
-            results = list(pool.map(_news_one, ids))
-        for sid, val in zip(ids, results):
-            if isinstance(val, list):
-                out[sid] = [x for x in val if isinstance(x, dict) and x.get("title")]
-            else:
-                out[sid] = []
-                failed += 1
-    # 只有「全挂了」才整体标 stale：单个源被墙（比如知乎要过验证）不该让整个组件报警
-    if ids and failed == len(ids):
-        out["stale"] = True
+    ids = list(dict.fromkeys(sid for sid in ids if sid in NEWS))
+    out, stamps, fresh = {}, [], False
+    for sid, val in zip(ids, NEWS_POOL.map(_news_one, ids)):
+        out[sid] = [x for x in val.get("items", []) if isinstance(x, dict) and x.get("title")]
+        if "fetchedAt" in val:
+            stamps.append(val["fetchedAt"])
+            fresh |= not val["stale"]
+    if stamps:
+        out["fetchedAt"] = min(stamps)
+    # 单个源失败时保留它的旧值，只在所有请求源都失败时标 stale。
+    out["stale"] = bool(ids) and not fresh
     return out
 
 
@@ -3287,8 +3338,7 @@ def ha_states(ids):
             return eid, None, str(exc)
 
     # 并发拉：HA 某一台设备/一条实体超时不能把整个组件拖住（顺序拉 8 条最坏 32 s）。
-    with ThreadPoolExecutor(max_workers=min(8, len(wanted))) as pool:
-        results = list(pool.map(one, wanted[:32]))
+    results = HA_POOL.map(one, wanted[:32])
 
     items = {}
     errors = []
@@ -3417,8 +3467,13 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            # 浏览器切页或改参时会中止已停用的取数请求。
+            if not self.path.startswith("/api/data/"):
+                raise
 
     def do_GET(self):
         url = urllib.parse.urlparse(self.path)
@@ -3446,13 +3501,13 @@ class Handler(BaseHTTPRequestHandler):
             return self._send(200, CACHE.get("wx:" + city, 900, lambda: weather(city)))
         if path == "/api/data/stock":
             sym = (qs.get("symbol") or ["sh000001"])[0]
-            return self._send(200, CACHE.get("st:" + sym, 15, lambda: stock(sym)))
+            return self._send(200, SOURCE_CACHE.get("st:" + sym, 15, lambda: _stock_quote(sym)))
         if path == "/api/data/kline":
             sym = (qs.get("symbol") or ["sh000001"])[0]
             return self._send(200, CACHE.get("kl:" + sym, 120, lambda: kline(sym)))
         if path == "/api/data/minute":
             sym = (qs.get("symbol") or ["sh000001"])[0]
-            return self._send(200, CACHE.get("mi:" + sym, 30, lambda: minute(sym)))
+            return self._send(200, SOURCE_CACHE.get("mi:" + sym, 30, lambda: minute(sym)))
         if path == "/api/data/portfolio":
             syms = (qs.get("symbols") or ["sh000001,sz399001"])[0]
             return self._send(200, CACHE.get("pf:" + syms, 10, lambda: portfolio(syms)))
@@ -3463,25 +3518,26 @@ class Handler(BaseHTTPRequestHandler):
             repo = (qs.get("repo") or ["tauri-apps/tauri"])[0]
             return self._send(200, CACHE.get("gh:" + repo, 300, lambda: github(repo)))
         if path == "/api/data/news":
-            return self._send(200, news((qs.get("sources") or ["toutiao,baidu,zhihu,weibo"])[0]))
+            sources = (qs.get("sources") or ["toutiao,baidu,zhihu,weibo"])[0]
+            return self._send(200, CACHE.get("news:" + sources, 10, lambda: news(sources)))
         if path == "/api/data/holiday":
             return self._send(200, CACHE.get("holiday", 3600, holidays))
         if path == "/api/data/music":
-            return self._send(200, CACHE.get("mu", 3, music))
+            return self._send(200, LOCAL_CACHE.get("mu", 3, music))
         if path == "/api/screensaver":
             return self._send(200, dict(load_saver_cfg(), files=screensaver_files(), screen=dict(SCREEN_STATE),
                                         saver=SAVER.status() if SAVER else None))
         if path == "/api/data/agents":
-            return self._send(200, CACHE.get("agents", 1, agents))
+            return self._send(200, LOCAL_CACHE.get("agents", 1, agents))
         if path == "/api/data/system":
             # 0.9s 缓存：多个组件共用一次采样，网速差分才有固定 dt
-            return self._send(200, CACHE.get("sys", 0.9, system_metrics))
+            return self._send(200, LOCAL_CACHE.get("sys", 0.9, system_metrics))
         if path == "/api/data/ha":
             ids = [x.strip() for x in (qs.get("entities") or [""])[0].split(",") if x.strip()]
             if not ids:
                 return self._send(200, {"online": False, "error": "未配置 HA 实体", "items": {}})
             key = "ha:" + ",".join(sorted(set(ids)))
-            return self._send(200, CACHE.get(key, 2.5, lambda: ha_states(ids)))
+            return self._send(200, LOCAL_CACHE.get(key, 2.5, lambda: ha_states(ids)))
         if path == "/api/data/agent":
             return self._send(200, agent_state())
         # 静态文件
@@ -3588,7 +3644,9 @@ class Handler(BaseHTTPRequestHandler):
             source_id = self.headers.get("X-CS80-Client", "")
             if source not in ("rust", "browser") or not re.fullmatch(r"[a-z0-9-]{1,80}", source_id):
                 return self._send(400, {"error": "invalid push source"})
-            return self._send(200, self.device.claim_source(source, source_id))
+            wait = self.headers.get("X-CS80-Wait-Ack", "")
+            wait_seq = int(wait) if source == "rust" and re.fullmatch(r"[0-9]{1,20}", wait) else None
+            return self._send(200, self.device.claim_source(source, source_id, wait_seq))
         if url.path == "/api/frame":
             body = self.rfile.read(n)
             if len(body) != n or len(body) != 800 * 1280 * 3:
