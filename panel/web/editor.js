@@ -3,7 +3,7 @@ import {
   CELL, COLS, ROWS, W, H, state, activePage, gridPage, loadLayout, saveLayout,
   setActivePage, touchWidget, widgetById,
 } from './core.js';
-import { THEME, WIDGETS, NEWS_TABS, NEWS_LABEL, newsSources, newsLabel } from './widgets.js';
+import { THEME, WIDGETS, NEWS_TABS, NEWS_LABEL, newsSources, newsRotateSeconds } from './widgets.js';
 
 const { GridStack } = window;
 
@@ -47,13 +47,19 @@ let grid = null;
 let hooks = {};
 let readOnly = false;   // kiosk：只渲染，不写布局、不触发拖拽
 let saveTimer = null;
+let saveGeneration = 0;
+let previewDirty = false;
+let layoutWrite = Promise.resolve();
+let switchingTo = null;
+let switchGeneration = 0;
+let confirmedActivePage = null;
 let previewTimer = null;
 let previewRequest = null;
 let dragging = false;
 const interacting = () => dragging;
 
 const el = (sel) => document.querySelector(sel);
-const isModulePage = (page) => page.type === 'custom' || page.type === 'rust';
+const isModulePage = (page) => page?.type === 'custom' || page?.type === 'rust';
 
 function toast(msg, kind = '') {
   const box = el('.toasts');
@@ -68,7 +74,12 @@ function toast(msg, kind = '') {
 function drawWidget(ctx, w, rect) {
   const def = WIDGETS[w.type];
   if (!def) return;
+  ctx.save();
   try {
+    ctx.beginPath();
+    ctx.rect(rect.x, rect.y, rect.w, rect.h);
+    ctx.clip();
+    ctx.beginPath();
     def.draw(ctx, rect, w.config || {}, state.data[w.id], THEME);
   } catch (e) {
     ctx.fillStyle = '#3a1d1d';
@@ -80,6 +91,9 @@ function drawWidget(ctx, w, rect) {
     ctx.fillText(`组件 ${w.type} 出错`, rect.x + 12, rect.y + 12);
     ctx.fillText(String(e).slice(0, 48), rect.x + 12, rect.y + 34);
     console.error('[widget]', w.type, e);
+  } finally {
+    ctx.restore();
+    ctx.beginPath();
   }
 }
 
@@ -116,34 +130,47 @@ function drawPreviewMessage(ctx, message, detail = '') {
 function stopPagePreview() {
   clearInterval(previewTimer);
   previewTimer = null;
+  cancelPreviewRequest();
+}
+
+function cancelPreviewRequest() {
   const request = previewRequest;
   previewRequest = null;
   request?.abort();
 }
 
 async function renderPagePreview(page, ctx) {
-  if (previewRequest || activePage() !== page) return;
+  const revision = state.layoutRevision;
+  if (previewRequest || previewDirty || switchingTo || activePage() !== page) return;
+  if (!revision) {
+    drawPreviewMessage(ctx, 'Rust renderer 预览不可用', '缺少布局版本');
+    return;
+  }
   const request = new AbortController();
   previewRequest = request;
+  const isCurrent = () => previewRequest === request && activePage() === page
+    && state.layoutRevision === revision;
   const timeout = setTimeout(() => request.abort(), 4500);
   const opts = { cache: 'no-store', signal: request.signal };
   const base = `${location.protocol}//${location.hostname}:8788`;
   try {
-    // 只让 Rust renderer 画这一页；它不影响设备正在推的 active page。
-    const lease = await fetch(`${base}/preview/page?page=${encodeURIComponent(page.id)}`, {
-      ...opts, method: 'POST',
-    });
-    if (!lease.ok) throw new Error(`续租失败 (${lease.status})`);
-    // renderer 1 Hz；等它重画一帧再取图。
-    await new Promise((r) => setTimeout(r, 1100));
-    if (previewRequest !== request) return;
-    const res = await fetch(`${base}/preview.png?t=${Date.now()}`, opts);
+    const query = new URLSearchParams({ page: page.id, revision });
+    const res = await fetch(`${base}/preview.png?${query}`, opts);
+    if (!isCurrent()) return;
     if (!res.ok) throw new Error(`${res.status}`);
+    if (decodeURIComponent(res.headers.get('X-CS80-Preview-Page') ?? '') !== page.id
+        || res.headers.get('X-CS80-Layout-Revision') !== revision) {
+      throw new Error('预览页面或版本不匹配');
+    }
+    if (res.status === 202) {
+      drawPreviewMessage(ctx, '正在等待 Rust renderer 预览…');
+      return;
+    }
     const bmp = await createImageBitmap(await res.blob());
-    if (previewRequest === request) ctx.drawImage(bmp, 0, 0);
+    if (isCurrent() && !request.signal.aborted) ctx.drawImage(bmp, 0, 0);
     bmp.close();
   } catch (e) {
-    if (previewRequest === request) {
+    if (isCurrent()) {
       drawPreviewMessage(ctx, 'Rust renderer 预览不可用', String(e));
     }
   } finally {
@@ -165,13 +192,42 @@ export async function renderAll() {
 function scheduleSave() {
   if (readOnly) return;
   clearTimeout(saveTimer);
-  saveTimer = setTimeout(async () => {
-    try {
-      await saveLayout();
-    } catch (e) {
-      toast('保存失败：' + e.message, 'warn');
-    }
+  const generation = markLayoutDirty();
+  saveTimer = setTimeout(() => {
+    saveTimer = null;
+    persistLayout(generation);
   }, 250);
+}
+
+function markLayoutDirty() {
+  previewDirty = true;
+  cancelPreviewRequest();
+  const page = activePage();
+  if (page && isModulePage(page)) {
+    drawPreviewMessage(el('#custom-canvas').getContext('2d'), '正在等待布局保存…');
+  }
+  return ++saveGeneration;
+}
+
+function writeLayout(operation) {
+  const result = layoutWrite.then(operation);
+  layoutWrite = result.catch(() => {});
+  return result;
+}
+
+async function persistLayout(generation) {
+  try {
+    const revision = await writeLayout(saveLayout);
+    if (generation !== saveGeneration) return;
+    state.layoutRevision = revision;
+    previewDirty = false;
+    const page = activePage();
+    if (page && previewTimer !== null) {
+      renderPagePreview(page, el('#custom-canvas').getContext('2d'));
+    }
+  } catch (e) {
+    toast('保存失败：' + e.message, 'warn');
+  }
 }
 
 // ---------------- 页面 tab ----------------
@@ -206,14 +262,39 @@ function renderTabs() {
     add.onclick = () => {
       const id = 'page-' + Math.random().toString(36).slice(2, 6);
       state.layout.pages.push({ id, name: '新画布 ' + (state.layout.pages.length + 1), type: 'grid', widgets: [] });
+      scheduleSave();
       switchPage(id);
     };
   }
 }
 
 async function switchPage(id) {
-  if (state.layout.activePage === id) return;
-  await setActivePage(id);
+  if ((switchingTo ?? state.layout.activePage) === id) return;
+  if (switchingTo === null) confirmedActivePage = state.layout.activePage;
+  const generation = ++switchGeneration;
+  switchingTo = id;
+  stopPagePreview();
+  if (isModulePage(activePage())) {
+    drawPreviewMessage(el('#custom-canvas').getContext('2d'), '正在切换画布…');
+  }
+  if (saveTimer !== null) {
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    await persistLayout(saveGeneration);
+  }
+  if (generation !== switchGeneration) return;
+  try {
+    await writeLayout(async () => {
+      if (generation !== switchGeneration) return;
+      await setActivePage(id);
+      confirmedActivePage = id;
+    });
+  } catch (e) {
+    if (generation === switchGeneration) toast('切换失败：' + e.message, 'warn');
+  }
+  if (generation !== switchGeneration) return;
+  state.layout.activePage = confirmedActivePage;
+  switchingTo = null;
   state.selected = null;
   state.pageChangedAt = Date.now();
   await mountActivePage();
@@ -335,8 +416,7 @@ function mountPagePreview(page) {
     drawPreviewMessage(ctx, '不支持的画布类型', String(page.type));
     return;
   }
-  ctx.fillStyle = THEME.bg;
-  ctx.fillRect(0, 0, W, H);
+  drawPreviewMessage(ctx, previewDirty ? '正在等待布局保存…' : '正在等待 Rust renderer 预览…');
   renderPagePreview(page, ctx);
   previewTimer = setInterval(() => renderPagePreview(page, ctx), 2500);
 }
@@ -354,7 +434,9 @@ async function mountActivePage() {
  * 整页 reload 会丢掉 pusher 的上一帧、重建整个 Chromium 页面（2~5 秒无帧），
  * 而原地重建只需要重画组件，pusher 的 diff 会把变化的 tile（或必要时整帧）推上去。 */
 export async function reloadLayout() {
+  stopPagePreview();
   await loadLayout();
+  previewDirty = false;
   await mountActivePage();
   renderTabs();
 }
@@ -521,7 +603,7 @@ function renderInspector() {
                  .join('')}
              </select></div>`
           : `<div class="field"><label>${label}</label>
-             <input class="input mono" data-cfg="${key}" value="${esc(w.config[key] ?? '')}"></div>`
+             <input class="input mono" data-cfg="${key}" ${w.type === 'news' && key === 'rotate' ? 'type="number" min="5" step="any"' : ''} value="${esc(w.config[key] ?? '')}"></div>`
       )
       .join('')}
     ${w.type === 'agent' ? agentToggles(w) : ''}
@@ -545,7 +627,13 @@ function renderInspector() {
 
   box.querySelectorAll('[data-cfg]').forEach((input) => {
     input.addEventListener('change', () => {
-      w.config[input.dataset.cfg] = input.value;
+      const key = input.dataset.cfg;
+      if (w.type === 'news' && key === 'rotate') {
+        w.config[key] = newsRotateSeconds(input.value);
+        input.value = String(w.config[key]);
+      } else {
+        w.config[key] = input.value;
+      }
       if (hooks.invalidateData) hooks.invalidateData(w.id);
       renderTile(w);
       scheduleSave();
@@ -816,11 +904,14 @@ export async function deleteCurrentPage() {
   }
   const page = activePage();
   if (!confirm(`删除画布「${page.name}」？`)) return;
+  clearTimeout(saveTimer);
+  saveTimer = null;
+  const generation = markLayoutDirty();
   state.layout.pages = state.layout.pages.filter((p) => p.id !== page.id);
-  await setActivePage(state.layout.pages[0].id);
+  state.layout.activePage = state.layout.pages[0].id;
   await mountActivePage();
   renderTabs();
-  await saveLayout();
+  await persistLayout(generation);
   hooks.onLayoutChange && hooks.onLayoutChange();
   toast('已删除');
 }

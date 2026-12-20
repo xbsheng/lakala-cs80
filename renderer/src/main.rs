@@ -108,7 +108,7 @@ fn main() -> Result<()> {
 
     let preview = if preview_port > 0 {
         let addr = format!("{preview_bind}:{preview_port}");
-        let p = preview::start(&addr, push_enabled);
+        let p = preview::start(&addr, push_enabled, &layout);
         if p.is_some() {
             println!("preview: http://{addr}/preview.png");
         }
@@ -116,8 +116,6 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let preview_frame = preview.as_ref().map(|p| p.frame.clone());
-    let preview_page = preview.as_ref().map(|p| p.page.clone());
 
     let mut pusher = if push_enabled {
         println!("push: enabled -> {host}");
@@ -128,9 +126,6 @@ fn main() -> Result<()> {
 
     let mut last_layout = serde_json::to_string(&layout)?;
     let mut last_poll = Instant::now();
-    let mut last_preview_at = Instant::now() - Duration::from_secs(1);
-    let mut last_preview_page_at = Instant::now() - Duration::from_secs(1);
-    let mut last_preview_page_id: Option<String> = None;
     println!("renderer: layout={} fps={fps} push={push_enabled}", layout.active_page().map(|p| p.id.as_str()).unwrap_or("-"));
 
     loop {
@@ -139,12 +134,7 @@ fn main() -> Result<()> {
         // 没人看预览、推帧又在退避 → 10 Hz 渲染纯属空转，降到 1 Hz。
         let preview_live = preview
             .as_ref()
-            .map(|p| {
-                let recent = p.viewers.lock().map(|at| at.elapsed().as_secs() < 10).unwrap_or(false);
-                // 帧还没生成过（刚启动/刚有人第一个请求）就得先编一张，否则第一次拉是空 body。
-                let empty = p.frame.lock().map(|f| f.is_empty()).unwrap_or(false);
-                recent || empty
-            })
+            .map(|p| p.lock().unwrap().live(started))
             .unwrap_or(false);
         let idle = !preview_live
             && pusher.as_ref().map(|p| p.backing_off()).unwrap_or(true)
@@ -166,6 +156,9 @@ fn main() -> Result<()> {
                             println!("layout changed -> {}", next.active_page().map(|p| p.id.as_str()).unwrap_or("-"));
                             last_layout = s;
                             layout = next;
+                            if let Some(p) = &preview {
+                                p.lock().unwrap().set_layout(&layout);
+                            }
                             if let Some(p) = &mut pusher { p.reset(); }
                         }
                         Err(e) => eprintln!("layout parse: {e}"),
@@ -176,7 +169,6 @@ fn main() -> Result<()> {
 
         let saver_playing = data.screensaver_playing();
 
-        let active_id = layout.active_page().map(|p| p.id.clone()).unwrap_or_default();
         let surface = match layout.active_page() {
             Some(page) => render_page(page, &data, &fonts, &theme, &mut assets),
             None => empty_surface(&theme),
@@ -190,42 +182,27 @@ fn main() -> Result<()> {
                 notifier.draw(&mut c, &theme, &mut assets);
             }
         }
-        // 没人拉 /preview.png（编辑器没开）就不必每秒编码一张 800×1280 PNG。
-        if let (Some(f), true) = (&preview_frame, preview_live) {
+        if let Some(p) = &preview {
             // 弹窗动画期间预览跟着 10 Hz 刷新，否则编辑器里看到的是跳帧。
             let preview_every = if notifier.visible() {
                 Duration::from_millis(100)
             } else {
                 Duration::from_secs(1)
             };
-            if last_preview_at.elapsed() >= preview_every {
-                last_preview_at = Instant::now();
+            let now = Instant::now();
+            let (active_due, requested) = {
+                let mut state = p.lock().unwrap();
+                (state.active_due(now, preview_every), state.next_page(now))
+            };
+            if active_due {
                 let png = encode_png(&mut surface);
-                if let Ok(mut g) = f.lock() { *g = png; }
+                p.lock().unwrap().publish_active(png);
             }
-        }
-
-        // 编辑器可以请求预览某个指定页面（不影响设备推送的 active page）。
-        if let (Some(f), Some(req)) = (&preview_frame, &preview_page) {
-            let requested = req.lock().ok().and_then(|g| g.clone());
-            // 编辑器每隔 2.5s 续租；编辑器关掉/切走后 6s 自动停止预览页渲染，
-            // 避免 renderer 一直额外拉 stockpage 的数据。
-            let requested = requested.filter(|(_, at)| at.elapsed() < Duration::from_secs(6));
-            let changed = requested.as_ref().map(|(id, _)| id) != last_preview_page_id.as_ref();
-            if let Some((id, _)) = requested {
-                if id != active_id
-                    && (changed || last_preview_page_at.elapsed() >= Duration::from_secs(1))
-                {
-                    last_preview_page_at = Instant::now();
-                    last_preview_page_id = Some(id.clone());
-                    if let Some(page) = layout.pages.iter().find(|p| p.id == id) {
-                        let mut pv = render_page(page, &data, &fonts, &theme, &mut assets);
-                        let png = encode_png(&mut pv);
-                        if let Ok(mut g) = f.lock() { *g = png; }
-                    }
-                }
-            } else {
-                last_preview_page_id = None;
+            // 每帧最多额外渲染一个预览页，独立于设备推帧。
+            if let Some(page) = requested.and_then(|id| layout.pages.iter().find(|p| p.id == id)) {
+                let mut pv = render_page(page, &data, &fonts, &theme, &mut assets);
+                let png = encode_png(&mut pv);
+                p.lock().unwrap().publish_page(&page.id, png);
             }
         }
 

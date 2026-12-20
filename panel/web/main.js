@@ -156,9 +156,10 @@ async function boot() {
     slider.style.setProperty('--pct', slider.value + '%');
   });
   slider.addEventListener('change', async () => {
+    const value = Number(slider.value);
     try {
-      await postJson('/api/control', { cmd: 'brightness', value: Number(slider.value) });
-      toast(`亮度 ${slider.value}`);
+      await postJson('/api/control', { cmd: 'brightness', value });
+      toast(`亮度 ${value}`);
     } catch (e) {
       toast('亮度设置失败：' + e.message, 'warn');
     }
@@ -201,8 +202,16 @@ async function boot() {
     await postJson('/api/device/reconnect', {});
     toast('正在重连设备…');
   };
-  el('#btn-sleep').onclick = () => postJson('/api/control', { cmd: 'sleep' }).then(() => toast('已待机'));
-  el('#btn-wake').onclick = () => postJson('/api/control', { cmd: 'wake' }).then(() => toast('已唤醒'));
+  for (const [cmd, label] of [['sleep', '待机'], ['wake', '唤醒']]) {
+    el(`#btn-${cmd}`).onclick = async () => {
+      try {
+        await postJson('/api/control', { cmd });
+        toast(`已${label}`);
+      } catch (e) {
+        toast(`${label}失败：${e.message}`, 'warn');
+      }
+    };
+  }
   // 音频播放：独立弹窗（非 MP3 在 host 侧用 ffmpeg 转成 128k MP3 再上传给设备）
   const audioModal = el('#audio-modal');
   el('#btn-audio-open').onclick = () => {

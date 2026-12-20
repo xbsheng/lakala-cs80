@@ -4,6 +4,7 @@ import io
 import json
 import threading
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import Mock, patch
 
 from host import Device, Handler, Saver, ThreadingHTTPServer
@@ -22,27 +23,34 @@ class Sidecar:
 
     def consume(self, ok=True):
         """Consume exactly one queued frame and report the simulated device ACK."""
-        self.device._write_next(self.device.q.get_nowait())
+        self.device._write_next()
         return self.ack(ok)
 
     def ack(self, ok=True):
-        command = self.stdin.getvalue()
-        self.stdin.seek(0)
-        self.stdin.truncate()
+        command = self.take()
         kind = {1: "frame", 2: "patch", 4: "saver"}[command[0]]
         if kind == "frame" and ok:
             pixels = bytearray()
             for r, g, b in zip(command[1::3], command[2::3], command[3::3]):
                 pixels.extend((((b & 248) << 8) | ((g & 252) << 3) | (r >> 3)).to_bytes(2, "little"))
             self.pixels = bytes(pixels)
-        self.device._frame_result(self, {"event": kind, "ok": int(ok)})
+        self.device._sidecar_event(self, {"event": kind, "ok": int(ok)})
         return kind
+
+    def take(self):
+        command = self.stdin.getvalue()
+        self.stdin.seek(0)
+        self.stdin.truncate()
+        return command
 
 
 class FrameTests(unittest.TestCase):
     def setUp(self):
-        with patch("host.load_config", return_value={}):
-            self.device = Device(no_device=True)
+        for setting in (patch("host.load_config", return_value={}), patch("host.save_config"),
+                        patch("host._night_window", return_value=(None, None)), patch("host.BRIGHTNESS_PIN", 0)):
+            setting.start()
+            self.addCleanup(setting.stop)
+        self.device = Device(no_device=True)
         self.sidecar = Sidecar(self.device)
         self.device.proc = self.sidecar
         self.device.status["device"] = "up"
@@ -76,14 +84,127 @@ class FrameTests(unittest.TestCase):
 
     def test_disconnect_marks_in_flight_frame_failed(self):
         queued = self.submit(b"\x01" + b"\x00" * (WIDTH * HEIGHT * 3))
+        self.device._write_next()
+        self.assertTrue(self.sidecar.take())
         self.device._device_down(self.sidecar)
         state = self.device.frame_status()
         self.assertFalse(state["ready"])
         self.assertIsNone(state["pending"])
         self.assertEqual(state["failed"], queued["accepted"])
         self.assertTrue(state["need_full"])
-        self.device._write_next(self.device.q.get_nowait())
+        self.device._write_next()
         self.assertEqual(self.sidecar.stdin.getvalue(), b"")
+
+    def wait_queued(self, count):
+        with self.device._q_lock:
+            self.assertTrue(self.device._q_lock.wait_for(lambda: len(self.device._queue) == count, 2))
+
+    def test_concurrent_full_replacement_preserves_control_fifo_and_acks(self):
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            bright = pool.submit(self.device.request_control, 1, 25, 3)
+            self.wait_queued(1)
+            first = self.submit(b"\x01first")
+            audio = pool.submit(self.device.audio, 5, timeout=3)
+            self.wait_queued(3)
+            start = threading.Barrier(2)
+
+            def enqueue_power():
+                start.wait(2)
+                return self.device.request_control(2, timeout=3)
+
+            power = pool.submit(enqueue_power)
+            start.wait(2)
+            second = self.submit(b"\x01second")
+            self.wait_queued(4)
+            latest = self.submit(b"\x01latest")
+            self.assertEqual(second["failed"], first["accepted"])
+            self.assertEqual(latest["failed"], second["accepted"])
+            self.assertEqual(latest["pending"], latest["accepted"])
+            self.assertIsNone(latest["completed"])
+
+            for payload, event, future in (
+                (b"\x03\x01\x19", {"event": "brightness", "ok": 1}, bright),
+                (b"\x05\x05" + bytes(15), {"event": "audio", "ok": 1, "sub": 5, "n": 1}, audio),
+                (b"\x03\x02\x00", {"event": "power", "ok": 0}, power),
+            ):
+                self.device._write_next()
+                self.assertEqual(self.sidecar.take(), payload)
+                self.assertFalse(future.done())
+                self.device._sidecar_event(self.sidecar, event)
+                self.assertEqual(future.result(1), event)
+
+            self.device._write_next()
+            self.assertEqual(self.sidecar.take(), b"\x01latest")
+            self.assertEqual(self.submit(b"\x01busy")["reason"], "busy")
+            self.assertIsNone(self.device.frame_status()["completed"])
+            self.device._sidecar_event(self.sidecar, {"event": "frame", "ok": 1})
+            self.assertEqual(self.device.frame_status()["completed"], latest["accepted"])
+            self.assertEqual(self.device._q_bytes, 0)
+
+    def test_full_queue_and_byte_limit_preserve_admitted_commands(self):
+        for cmd in (2, 3, 5):
+            self.assertTrue(self.device.control(cmd))
+        first = self.submit(b"\x01first")
+        self.assertTrue(first["queued"])
+        self.assertEqual(self.device.request_control(4), {"ok": False, "err": "queue"})
+        self.assertEqual(self.device.audio_block(0, b"mp3"), {"ok": False, "err": "queue"})
+        self.device.Q_MAX_BYTES = self.device._q_bytes
+        too_large = self.submit(b"\x01larger")
+        self.assertEqual(too_large["reason"], "queue")
+        self.assertEqual(too_large["pending"], first["accepted"])
+        self.assertIsNone(too_large["failed"])
+        latest = self.submit(b"\x01newer")
+        self.assertTrue(latest["queued"])
+        self.assertEqual(latest["failed"], first["accepted"])
+        for cmd, name in ((2, "power"), (3, "power"), (5, "hello")):
+            self.device._write_next()
+            self.assertEqual(self.sidecar.take(), bytes([3, cmd, 0]))
+            self.device._sidecar_event(self.sidecar, {"event": name, "ok": 1})
+        self.device._write_next()
+        self.assertEqual(self.sidecar.take(), b"\x01newer")
+
+    def test_full_replaces_queued_patch_but_only_full_ack_advances_base(self):
+        base = self.submit(b"\x01base")
+        self.sidecar.consume()
+        patch = self.submit(b"\x02patch", str(base["accepted"]))
+        full = self.submit(b"\x01full")
+        self.assertEqual(full["failed"], patch["accepted"])
+        self.assertEqual(full["completed"], base["accepted"])
+        self.device._write_next()
+        self.assertEqual(self.sidecar.take(), b"\x01full")
+        self.device._sidecar_event(self.sidecar, {"event": "patch", "ok": 1})
+        self.assertEqual(self.device.frame_status()["completed"], base["accepted"])
+        self.device._sidecar_event(self.sidecar, {"event": "frame", "ok": 1})
+        self.assertEqual(self.device.frame_status()["completed"], full["accepted"])
+
+    def test_disconnect_reports_inflight_and_queued_commands_without_replay(self):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            audio = pool.submit(self.device.audio_block, 0, b"mp3")
+            self.wait_queued(1)
+            self.device._write_next()
+            self.assertEqual(self.sidecar.take()[:1], b"\x06")
+            power = pool.submit(self.device.request_control, 3, timeout=3)
+            self.wait_queued(1)
+            frame = self.submit(b"\x01frame")
+            self.device._sidecar_event(self.sidecar, {"event": "lost", "reason": "test"})
+            for future in (audio, power):
+                self.assertEqual(future.result(1), {"ok": False, "err": "device-down"})
+            self.assertEqual(self.device.frame_status()["failed"], frame["accepted"])
+            self.assertEqual(self.device._q_bytes, 0)
+            self.assertEqual(self.device.request_control(2), {"ok": False, "err": "device-down"})
+            new_sidecar = Sidecar(self.device)
+            with self.device._q_lock:
+                self.device.proc = new_sidecar
+                self.device.session += 1
+                self.device.status["device"] = "up"
+            new_power = pool.submit(self.device.request_control, 2, timeout=3)
+            self.wait_queued(1)
+            self.device._write_next()
+            self.assertEqual(new_sidecar.take(), b"\x03\x02\x00")
+            self.assertFalse(self.device._sidecar_event(self.sidecar, {"event": "power", "ok": 1}))
+            self.assertFalse(new_power.done())
+            self.device._sidecar_event(new_sidecar, {"event": "power", "ok": 1})
+            self.assertTrue(new_power.result(1)["ok"])
 
 
 class OwnershipTests(unittest.TestCase):
@@ -135,7 +256,7 @@ class OwnershipTests(unittest.TestCase):
     def test_rust_preempts_browser_and_drains_an_in_flight_frame(self):
         browser = self.device.claim_source("browser", "browser")
         old = self.with_claim(browser)
-        self.device._write_next(self.device.q.get_nowait())
+        self.device._write_next()
         rust = self.device.claim_source("rust", "rust")
         self.assertNotEqual(rust["lease"], browser["lease"])
         self.assertEqual(self.with_claim(browser)["reason"], "source")
@@ -174,7 +295,7 @@ class OwnershipTests(unittest.TestCase):
                 late_saver = self.device.submit_frame(b"\x04" + bytes(WIDTH * HEIGHT * 2),
                                                      saver_token=token)
                 self.assertEqual(late_saver["reason"], "source")
-                self.device._write_next(self.device.q.get_nowait())
+                self.device._write_next()
                 self.assertEqual(self.sidecar.stdin.getvalue(), b"")
                 resumed = self.device.claim_source("rust", "rust")
                 self.assertTrue(self.with_claim(resumed)["queued"])
@@ -199,7 +320,7 @@ class OwnershipTests(unittest.TestCase):
             self.assertEqual(self.with_claim(rust)["reason"], "source")
             self.assertEqual(self.with_claim(browser)["reason"], "source")
             # A frame queued by the old Rust process must never reach stdin.
-            self.device._write_next(self.device.q.get_nowait())
+            self.device._write_next()
             self.assertFalse(self.sidecar.stdin.getvalue())
             self.assertEqual(self.with_claim(restarted, self.patch)["reason"], "need-full")
             self.assertTrue(self.with_claim(restarted)["queued"])
