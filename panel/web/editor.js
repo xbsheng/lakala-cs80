@@ -1,6 +1,6 @@
 // 编辑器：多画布（页面 tab）+ gridstack 网格 + 组件属性 + 自定义页面编辑
 import {
-  CELL, COLS, ROWS, W, H, state, activePage, gridPage, loadLayout, loadPageModule, saveLayout,
+  CELL, COLS, ROWS, W, H, state, activePage, gridPage, loadLayout, saveLayout,
   setActivePage, touchWidget, widgetById,
 } from './core.js';
 import { THEME, WIDGETS, NEWS_TABS, NEWS_LABEL, newsSources, newsLabel } from './widgets.js';
@@ -47,13 +47,13 @@ let grid = null;
 let hooks = {};
 let readOnly = false;   // kiosk：只渲染，不写布局、不触发拖拽
 let saveTimer = null;
-let customCanvas = null;
-let customPreviewTimer = null;
-let customPreviewBusy = false;
+let previewTimer = null;
+let previewRequest = null;
 let dragging = false;
 const interacting = () => dragging;
 
 const el = (sel) => document.querySelector(sel);
+const isModulePage = (page) => page.type === 'custom' || page.type === 'rust';
 
 function toast(msg, kind = '') {
   const box = el('.toasts');
@@ -69,7 +69,7 @@ function drawWidget(ctx, w, rect) {
   const def = WIDGETS[w.type];
   if (!def) return;
   try {
-    def.draw(ctx, rect, w.config || {}, state.data[w.id], state.layout.theme || THEME);
+    def.draw(ctx, rect, w.config || {}, state.data[w.id], THEME);
   } catch (e) {
     ctx.fillStyle = '#3a1d1d';
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
@@ -98,40 +98,57 @@ export function renderTile(w) {
   drawWidget(ctx, w, { x: 0, y: 0, w: canvas.width, h: canvas.height });
 }
 
-async function renderCustomPreview(page) {
-  if (!customCanvas || customPreviewBusy) return;
-  customPreviewBusy = true;
-  if (customCanvas.width !== W || customCanvas.height !== H) {
-    customCanvas.width = W;
-    customCanvas.height = H;
+function drawPreviewMessage(ctx, message, detail = '') {
+  ctx.fillStyle = THEME.bg;
+  ctx.fillRect(0, 0, W, H);
+  ctx.fillStyle = '#ffd7d7';
+  ctx.font = '400 20px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
+  ctx.textAlign = 'left';
+  ctx.textBaseline = 'top';
+  ctx.fillText(message, 40, 60);
+  if (detail) {
+    ctx.fillStyle = '#8b8c96';
+    ctx.font = '400 15px ui-monospace, monospace';
+    ctx.fillText(detail.slice(0, 90), 40, 92);
   }
-  const ctx = customCanvas.getContext('2d');
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
+}
+
+function stopPagePreview() {
+  clearInterval(previewTimer);
+  previewTimer = null;
+  const request = previewRequest;
+  previewRequest = null;
+  request?.abort();
+}
+
+async function renderPagePreview(page, ctx) {
+  if (previewRequest || activePage() !== page) return;
+  const request = new AbortController();
+  previewRequest = request;
+  const timeout = setTimeout(() => request.abort(), 4500);
+  const opts = { cache: 'no-store', signal: request.signal };
   const base = `${location.protocol}//${location.hostname}:8788`;
   try {
     // 只让 Rust renderer 画这一页；它不影响设备正在推的 active page。
-    await fetch(`${base}/preview/page?page=${encodeURIComponent(page.id)}`, {
-      method: 'POST', cache: 'no-store',
+    const lease = await fetch(`${base}/preview/page?page=${encodeURIComponent(page.id)}`, {
+      ...opts, method: 'POST',
     });
+    if (!lease.ok) throw new Error(`续租失败 (${lease.status})`);
     // renderer 1 Hz；等它重画一帧再取图。
     await new Promise((r) => setTimeout(r, 1100));
-    const res = await fetch(`${base}/preview.png?t=${Date.now()}`, { cache: 'no-store' });
+    if (previewRequest !== request) return;
+    const res = await fetch(`${base}/preview.png?t=${Date.now()}`, opts);
     if (!res.ok) throw new Error(`${res.status}`);
     const bmp = await createImageBitmap(await res.blob());
-    ctx.drawImage(bmp, 0, 0);
+    if (previewRequest === request) ctx.drawImage(bmp, 0, 0);
+    bmp.close();
   } catch (e) {
-    ctx.fillStyle = (state.layout.theme || {}).bg || THEME.bg;
-    ctx.fillRect(0, 0, W, H);
-    ctx.fillStyle = '#ffd7d7';
-    ctx.font = '400 20px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
-    ctx.textAlign = 'left';
-    ctx.textBaseline = 'top';
-    ctx.fillText('Rust renderer 未运行 / preview 不可用', 40, 60);
-    ctx.fillStyle = '#8b8c96';
-    ctx.font = '400 15px ui-monospace, monospace';
-    ctx.fillText(String(e).slice(0, 90), 40, 92);
+    if (previewRequest === request) {
+      drawPreviewMessage(ctx, 'Rust renderer 预览不可用', String(e));
+    }
   } finally {
-    customPreviewBusy = false;
+    clearTimeout(timeout);
+    if (previewRequest === request) previewRequest = null;
   }
 }
 
@@ -141,7 +158,7 @@ export async function renderAll() {
   if (page.type === 'grid') {
     for (const w of page.widgets) renderTile(w);
   }
-  // custom 页面由 Rust renderer 的 /preview.png 刷新（mountCustom 里的 timer），
+  // 模块页面由 Rust renderer 的 /preview.png 刷新，
   // 不跟随 200ms 的 grid tick；否则会把预览图每 200ms 清掉。
 }
 
@@ -160,12 +177,13 @@ function scheduleSave() {
 // ---------------- 页面 tab ----------------
 function renderTabs() {
   const box = el('#page-tabs');
+  const labels = { custom: '自定义', rust: 'Rust' };
   box.innerHTML =
     state.layout.pages
       .map(
-        (p) => `<button class="tab${p.id === state.layout.activePage ? ' active' : ''}" data-id="${p.id}">
+        (p) => `<button class="tab${p.id === state.layout.activePage ? ' active' : ''}" data-id="${esc(p.id)}">
           <span class="tab-name">${esc(p.name)}</span>
-          <span class="tab-kind">${p.type === 'custom' ? '自定义' : p.widgets.length + ' 组件'}</span>
+          <span class="tab-kind">${p.type === 'grid' ? p.widgets.length + ' 组件' : isModulePage(p) ? labels[p.type] : '未知类型'}</span>
         </button>`
       )
       .join('') + `<button class="tab tab-add" id="tab-add" title="新建空白画布">＋</button>
@@ -299,35 +317,36 @@ function mountGrid() {
   });
 }
 
-function mountCustom() {
+function mountPagePreview(page) {
   if (grid) {
     grid.destroy(false);
     grid = null;
   }
   tiles.clear();
   el('#grid').innerHTML = '';
-  clearInterval(customPreviewTimer);
-  customPreviewTimer = null;
   el('#board').hidden = true;
   el('#custom-holder').hidden = false;
-  customCanvas = el('#custom-canvas');
+  const canvas = el('#custom-canvas');
+  canvas.width = W;
+  canvas.height = H;
   applyZoom(state.zoom);
-  const ctx = customCanvas.getContext('2d');
-  ctx.setTransform(1, 0, 0, 1, 0, 0);
-  ctx.fillStyle = (state.layout.theme || {}).bg || THEME.bg;
+  const ctx = canvas.getContext('2d');
+  if (!isModulePage(page)) {
+    drawPreviewMessage(ctx, '不支持的画布类型', String(page.type));
+    return;
+  }
+  ctx.fillStyle = THEME.bg;
   ctx.fillRect(0, 0, W, H);
-  renderCustomPreview(activePage());
-  customPreviewTimer = setInterval(() => {
-    const p = activePage();
-    if (p && p.type === 'custom') renderCustomPreview(p);
-  }, 2500);
+  renderPagePreview(page, ctx);
+  previewTimer = setInterval(() => renderPagePreview(page, ctx), 2500);
 }
 
 async function mountActivePage() {
+  stopPagePreview();
   const page = activePage();
   if (!page) return;
   if (page.type === 'grid') mountGrid();
-  else mountCustom();
+  else mountPagePreview(page);
   renderInspector();
 }
 
@@ -440,20 +459,24 @@ function renderInspector() {
   const page = activePage();
   if (!page) return;
 
-  if (page.type === 'custom') {
+  if (isModulePage(page)) {
+    const rust = page.type === 'rust';
+    const field = rust ? 'page' : 'module';
+    const target = page[field] ?? (rust ? '' : 'pages/stock.js');
     box.innerHTML = `
-      <div class="section-label">自定义画布 · ${esc(page.name)}</div>
-      <div class="field"><label>模块（相对 panel/web/）</label>
-        <input class="input mono" data-page="module" value="${esc(page.module || 'pages/stock.js')}"></div>
-      <div class="field"><label>配置（JSON，传给模块的 draw）</label>
+      <div class="section-label">${rust ? 'Rust 画布' : '自定义画布'} · ${esc(page.name)}</div>
+      <div class="field"><label>${rust ? 'Rust 页面标识' : '模块（相对 panel/web/）'}</label>
+        <input class="input mono" data-page="${field}" value="${esc(target)}"></div>
+      <div class="field"><label>配置（JSON）</label>
         <textarea class="input mono" data-page="config" rows="6" style="height:auto;padding:6px">${esc(
-          JSON.stringify(page.config || {}, null, 1)
+          JSON.stringify(page.config ?? {}, null, 1)
         )}</textarea></div>
-      <div class="hint">页面是一个 ES 模块：<code>export default { needs, draw(ctx, size, data, cfg, theme) }</code><br>
-        示例见 <code>panel/web/pages/stock.js</code>（自选股 + 分时图），改完保存即生效。</div>`;
+      <div class="hint">${rust
+        ? 'Rust 页面必须注册在 renderer 中，例如 <code>stock</code>。'
+        : '旧版模块需有对应的 Rust 页面才能预览，例如 <code>pages/stock.js</code>。'}</div>`;
     box.querySelectorAll('[data-page]').forEach((input) => {
       input.addEventListener('change', () => {
-        if (input.dataset.page === 'module') page.module = input.value.trim();
+        if (input.dataset.page === field) page[field] = input.value.trim();
         else {
           try {
             page.config = JSON.parse(input.value || '{}');
@@ -463,11 +486,14 @@ function renderInspector() {
           }
         }
         if (hooks.invalidatePage) hooks.invalidatePage(page.id);
-        renderCustomPreview(page);
         scheduleSave();
         hooks.onLayoutChange && hooks.onLayoutChange();
       });
     });
+    return;
+  }
+  if (page.type !== 'grid') {
+    box.innerHTML = `<div class="hint">不支持的画布类型 · ${esc(page.type)}</div>`;
     return;
   }
 

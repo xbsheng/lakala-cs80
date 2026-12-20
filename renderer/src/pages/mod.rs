@@ -9,14 +9,19 @@ use crate::layout::Page as LayoutPage;
 use crate::theme::Theme;
 
 pub fn rust_page(page: &LayoutPage) -> Option<&'static dyn RustPage> {
-    let module = page.module.as_deref().unwrap_or("");
-    let page_name = page.page.as_deref().unwrap_or("");
-    if page.kind == "rust" || page.kind == "custom" {
-        if page_name == "stock" || module.ends_with("stock.js") || page.id == "stockpage" {
-            return Some(&stock::STOCK);
+    match page.kind.as_str() {
+        "rust" if page.page.as_deref() == Some("stock") => Some(&stock::STOCK),
+        "custom" => {
+            let module = page.module.as_deref().filter(|module| !module.is_empty());
+            match module {
+                None | Some("pages/stock.js" | "./pages/stock.js" | "/pages/stock.js") => {
+                    Some(&stock::STOCK)
+                }
+                _ => None,
+            }
         }
+        _ => None,
     }
-    None
 }
 
 pub trait RustPage {
@@ -38,7 +43,44 @@ pub fn draw(page: &LayoutPage, c: &mut Canvas2D, data: &Value, w: f32, h: f32, t
             c.set_font(24.0, 400, false);
             c.set_align(crate::canvas::Align::Center);
             c.set_baseline(crate::canvas::Baseline::Middle);
-            c.fill_text("Rust page not found", w / 2.0, h / 2.0);
+            let message = match page.kind.as_str() {
+                "custom" => "Custom module is unavailable in the Rust renderer",
+                "rust" => "Rust page is unavailable in this renderer",
+                _ => "Unsupported page type",
+            };
+            c.fill_text(message, w / 2.0, h / 2.0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn resolves_module_pages_by_their_schema() {
+        let known = [
+            json!({"id": "stocks", "type": "rust", "page": "stock"}),
+            json!({"id": "legacy", "type": "custom", "module": "pages/stock.js"}),
+            json!({"id": "legacy", "type": "custom", "module": "./pages/stock.js"}),
+            json!({"id": "legacy", "type": "custom"}),
+        ];
+        for value in known {
+            let page: LayoutPage = serde_json::from_value(value).unwrap();
+            assert!(rust_page(&page).is_some(), "{page:?}");
+        }
+
+        let unsupported = [
+            json!({"id": "stockpage", "type": "rust", "page": "future", "module": "pages/stock.js"}),
+            json!({"id": "stockpage", "type": "rust"}),
+            json!({"id": "stockpage", "type": "custom", "module": "pages/other-stock.js", "page": "stock"}),
+            json!({"id": "stockpage", "type": "grid", "page": "stock"}),
+        ];
+        for value in unsupported {
+            let page: LayoutPage = serde_json::from_value(value).unwrap();
+            assert!(rust_page(&page).is_none(), "{page:?}");
+            assert!(needs(&page).is_empty());
         }
     }
 }
