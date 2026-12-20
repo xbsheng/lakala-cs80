@@ -1,19 +1,7 @@
 // 组件定义：一份 draw() 同时用于「编辑器里的每个格子」和「推给屏的整帧」。
 // 视觉语言照 glance：卡片底色略高于页面、大写小标题、弱化分隔线、数字用等宽、accent 金色。
 
-export const THEME = {
-  bg: '#141519',
-  card: '#1a1c22',
-  cardHi: '#20232b',
-  line: '#2a2c34',
-  fg: '#d6d7dc',
-  fg2: '#b4b5bd',
-  fg3: '#8b8c96',
-  fg4: '#52535c',
-  accent: '#d8bb85',
-  up: '#ef6f6f',
-  down: '#5fc98d',
-};
+export { THEME } from './theme.js';
 
 import { solarToLunar } from './lunar.js';
 
@@ -908,6 +896,7 @@ function haChip(ctx, x, y, w, h, label, text, color, t) {
 export const WIDGETS = {
   clock: {
     label: '时钟',
+    description: '数字时钟，可显示城市天气。',
     icon: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/>',
     min: [2, 1],
     config: { city: '北京', showWeather: true, font: 'mono' },
@@ -993,6 +982,7 @@ export const WIDGETS = {
 
   agent: {
     label: 'Agent',
+    description: '本机 Agent 会话状态与任务。',
     icon: '<rect x="2.5" y="3.5" width="11" height="9" rx="2"/><path d="M6 6.5v3M10 6.5v3"/>',
     min: [2, 2],
     // 有 running 会话时 1s，全部结束/等待时保持 3s
@@ -1097,6 +1087,7 @@ export const WIDGETS = {
 
   system: {
     label: '电脑',
+    description: '本机 CPU、内存和网络指标。',
     icon: '<rect x="2" y="3" width="12" height="8" rx="1.5"/><path d="M5.5 13.5h5"/>',
     min: [2, 1],
     needs: { kind: 'system', ttl: 1000 },
@@ -1131,6 +1122,7 @@ export const WIDGETS = {
 
   weather: {
     label: '天气',
+    description: '指定城市的气温与天气状况。',
     icon: '<path d="M5 11.5a2.5 2.5 0 0 1 .3-5 3.5 3.5 0 0 1 6.6 1A2 2 0 0 1 12 11.5"/><circle cx="5.5" cy="4.5" r="1.6"/>',
     min: [1, 1],
     needs: { kind: 'weather', ttl: 600000, query: (cfg) => ({ city: cfg.city || '北京' }) },
@@ -1166,6 +1158,7 @@ export const WIDGETS = {
 
   stock: {
     label: '股票',
+    description: '自选股价格、涨跌和盘中走势。',
     icon: '<path d="M2.5 11.5l3.5-3.5 2.5 2 4-4.5"/><path d="M10 5.5h3v3"/>',
     min: [2, 1],
     config: {
@@ -1223,6 +1216,7 @@ export const WIDGETS = {
 
   kline: {
     label: 'K 线',
+    description: '单只标的的蜡烛图与成交量。',
     icon: '<path d="M4 3v10M4 6h3M4 9h3M10 4v9M10 6h3M10 10h3"/>',
     min: [2, 1],
     needs: { kind: 'kline', ttl: 120000, when: tradingHours, query: (cfg) => ({ symbol: cfg.symbol || 'sh000001' }) },
@@ -1272,6 +1266,7 @@ export const WIDGETS = {
 
   crypto: {
     label: '加密',
+    description: '数字资产价格与涨跌幅。',
     icon: '<circle cx="8" cy="8" r="6"/><path d="M6.2 5.5h2.6a1.7 1.7 0 0 1 0 3.4H6.2m0 0h2.9a1.7 1.7 0 0 1 0 3.4H6.2M7.4 4v8.6"/>',
     min: [1, 1],
     needs: { kind: 'crypto', ttl: 60000, query: (cfg) => ({ ids: cfg.ids || 'bitcoin,ethereum' }) },
@@ -1308,6 +1303,7 @@ export const WIDGETS = {
 
   github: {
     label: 'GitHub',
+    description: '仓库星标、语言、Issue 数和最近推送时间。',
     icon: '<path d="M8 1.8a6.2 6.2 0 0 0-2 12.1c.3.1.4-.1.4-.3v-1.1c-1.7.4-2.1-.8-2.1-.8-.3-.7-.7-.9-.7-.9-.6-.4 0-.4 0-.4.6 0 1 .7 1 .7.6 1 1.5.7 1.9.5 0-.4.2-.7.4-.9-1.4-.2-2.8-.7-2.8-3.1 0-.7.2-1.2.6-1.7-.1-.2-.3-.8.1-1.7 0 0 .5-.2 1.7.6a5.9 5.9 0 0 1 3.1 0c1.2-.8 1.7-.6 1.7-.6.4.9.1 1.5.1 1.7.4.5.6 1 .6 1.7 0 2.4-1.4 2.9-2.8 3.1.2.2.4.6.4 1.1v1.6c0 .2.1.4.4.3A6.2 6.2 0 0 0 8 1.8z"/>',
     min: [1, 1],
     needs: { kind: 'github', ttl: 300000, query: (cfg) => ({ repo: cfg.repo || 'tauri-apps/tauri' }) },
@@ -1339,6 +1335,7 @@ export const WIDGETS = {
 
   music: {
     label: '音乐',
+    description: '本机音乐播放器的当前曲目。',
     icon: '<path d="M6 11.5V4l6-1.5v7.5"/><circle cx="4.5" cy="12" r="1.8"/><circle cx="10.5" cy="10.5" r="1.8"/>',
     min: [1, 1],
     needs: { kind: 'music', ttl: 5000 },
@@ -1366,6 +1363,7 @@ export const WIDGETS = {
 
   timer: {
     label: '倒计时',
+    description: '距指定时刻剩余的时间。',
     icon: '<circle cx="8" cy="9" r="5"/><path d="M8 6.5V9l1.8 1.2M6.5 2h3"/>',
     min: [1, 1],
     config: { label: '下班', time: '18:00' },
@@ -1394,6 +1392,7 @@ export const WIDGETS = {
 
   note: {
     label: '便签',
+    description: '显示可编辑的短文本。',
     icon: '<path d="M3 2.5h10v8l-3.5 3H3z"/><path d="M9.5 13.5v-3h3"/>',
     min: [1, 1],
     config: { text: '写点什么' },
@@ -1418,9 +1417,37 @@ export const WIDGETS = {
       if (line) ctx.fillText(line, inner.x, y);
     },
   },
+  local_uptime: {
+    label: '本地运行时长',
+    description: '显示本机 CS80 Host 的运行时长，支持秒或分钟。',
+    keywords: '离线 动态 示例 uptime host',
+    icon: '<path d="M2 12h12M4 10V7m4 3V5m4 5V3"/>',
+    min: [2, 1],
+    config: { unit: 's' },
+    fields: [['unit', '单位', [['s', '秒'], ['min', '分钟']]]],
+    sample: { seconds: 780 },
+    needs: { kind: 'local_uptime', ttl: 5000 },
+    refreshable: true,
+    draw(ctx, r, cfg, data, theme) {
+      const minutes = cfg.unit === 'min';
+      const inner = card(ctx, r, theme, {
+        title: cfg.title || '本地运行时长',
+        meta: minutes ? '分钟' : '秒',
+        metaColor: theme.fg3,
+      });
+      const value = Number.isSafeInteger(data?.seconds) && data.seconds >= 0
+        ? String(Math.floor(data.seconds / (minutes ? 60 : 1))) : '—';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'left';
+      ctx.fillStyle = data?.stale ? theme.fg3 : theme.accent;
+      fitFont(ctx, value, inner.w, Math.min(70, inner.h * 0.72), 500, true);
+      ctx.fillText(value, inner.x, inner.y + inner.h / 2);
+    },
+  },
   // 表盘时钟：刻度圈 + 左右大数字 + 中央指针 + 底部天气（参考用户给的截图）
   clock_dial: {
     label: '时钟 · 表盘',
+    description: '带指针与刻度的时钟，可显示城市天气。',
     icon: '<circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/><path d="M8 1.6v1M8 13.4v1M1.6 8h1M13.4 8h1"/>',
     min: [3, 2],
     config: { city: '北京', showWeather: true, customTitle: true },
@@ -1564,6 +1591,7 @@ export const WIDGETS = {
   // 2×2 方形：CPU 外环 / MEM 内环，猫在内环里跑，缺口放读数 + 网速
   runcat: {
     label: 'RunCat',
+    description: '用跑猫动画展示本机负载。',
     icon: '<path d="M2.5 9.5h2l1.5-3 1.5 5 2-6 1.5 4h2.5"/>',
     min: [2, 2],
     needs: { kind: 'system', ttl: 1000 },
@@ -1616,6 +1644,7 @@ export const WIDGETS = {
   // 5×2 长条：左輺道跑猫，右 CPU/MEM 两行大数字 + 折线，左下网速
   runcat_bar: {
     label: 'RunCat 条',
+    description: '横向跑猫动画与系统指标。',
     icon: '<path d="M2.5 10.5h11"/><path d="M4 10.5V8l2 1 2-4 2 5 2-3v3.5"/>',
     min: [5, 2],
     needs: { kind: 'system', ttl: 1000 },
@@ -1675,6 +1704,7 @@ export const WIDGETS = {
   // 热榜资讯：顶部 Tab = 数据源（用户勾选哪几个就轮播哪几个），行数由组件高度决定
   news: {
     label: '资讯',
+    description: '按配置轮播多个热榜来源。',
     icon: '<path d="M3 3.5h10v9H3z"/><path d="M5 6h6M5 8.5h5M5 11h3"/>',
     min: [3, 2],
     config: { sources: ['toutiao', 'baidu', 'zhihu', 'weibo'], rotate: 60, labels: {} },
@@ -1804,6 +1834,7 @@ export const WIDGETS = {
   // 假期倒计时：按宽高切四种版式（横版大数字+列表 / 竖版列表 / 横版单条 / 方形大数字）
   holiday: {
     label: '假期',
+    description: '显示节假日及剩余天数。',
     icon: '<path d="M3 6h10v7.5H3z"/><path d="M3 9h10M6.2 3.5v3M9.8 3.5v3"/>',
     min: [1, 1],
     needs: { kind: 'holiday', ttl: 1800000 },
@@ -1893,6 +1924,7 @@ export const WIDGETS = {
 
   ha: {
     label: 'Home Assistant',
+    description: '配置家庭传感器和设备状态。',
     icon: '<path d="M2.5 7.5 8 3l5.5 4.5V13a1 1 0 0 1-1 1H3.5a1 1 0 0 1-1-1z"/><path d="M6.5 14V9.5h3V14"/>',
     min: [2, 1],
     config: {

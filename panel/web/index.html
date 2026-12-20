@@ -34,8 +34,34 @@
   </header>
 
   <aside class="sidebar">
+    <div class="section-label">主题</div>
+    <fieldset id="theme-controls" class="theme-controls">
+      <select id="theme-preset" class="input" aria-label="主题预设">
+        <option value="default">默认</option>
+        <option value="forest">松林</option>
+        <option value="custom">自定义颜色</option>
+      </select>
+      <canvas id="theme-preview" class="catalog-preview" aria-label="主题预览"></canvas>
+      <details>
+        <summary>调整颜色</summary>
+        <div id="theme-colors" class="theme-colors"></div>
+      </details>
+      <div class="row wrap">
+        <button type="button" class="btn btn-sm" id="theme-save">保存主题</button>
+        <button type="button" class="btn btn-sm" id="theme-reset">还原默认</button>
+        <button type="button" class="btn btn-sm" id="theme-cancel">取消预览</button>
+      </div>
+      <div id="theme-status" class="hint" role="status"></div>
+    </fieldset>
+
     <div class="section-label">组件库</div>
+    <input type="search" id="catalog-search" class="input" placeholder="搜索组件" aria-label="搜索组件">
     <div class="palette" id="palette"></div>
+    <div id="catalog-details" hidden>
+      <canvas id="catalog-preview" class="catalog-preview" aria-label="组件预览"></canvas>
+      <p id="catalog-description" class="hint"></p>
+      <button type="button" class="btn btn-sm" id="catalog-add">添加到画布</button>
+    </div>
 
     <div class="section-label">布局</div>
     <div class="row wrap">
@@ -48,7 +74,7 @@
       <button class="btn btn-sm" id="btn-delpage">删除画布</button>
     </div>
     <div class="hint" style="margin-top:10px">
-      点组件库添加；拖动组件移动，拖四角/四边缩放。<br>
+      在组件库选中组件后添加；拖动组件移动，拖四角/四边缩放。<br>
       <kbd>←↑→↓</kbd> 微调 <kbd>⌘D</kbd> 复制 <kbd>⌫</kbd> 删除
     </div>
   </aside>
@@ -56,6 +82,7 @@
   <section class="stage">
     <div class="board" id="board">
       <div class="grid-stack" id="grid"></div>
+      <canvas id="theme-board-preview" width="800" height="1280" aria-label="画布主题预览" hidden></canvas>
     </div>
     <div class="board" id="custom-holder" hidden>
       <canvas id="custom-canvas" width="800" height="1280"></canvas>

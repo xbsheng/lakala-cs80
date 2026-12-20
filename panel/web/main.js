@@ -148,6 +148,7 @@ async function boot() {
     },
     invalidateData: (id) => dataLoop.invalidate(id),
     invalidatePage: (id) => dataLoop.invalidatePage(id),
+    refreshWidget: (widget) => dataLoop.refresh(widget),
   });
   el('#btn-delpage').onclick = () => deleteCurrentPage();
 

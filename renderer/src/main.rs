@@ -97,7 +97,7 @@ fn main() -> Result<()> {
         Some(path) => Fonts::from_file(&path)?,
         None => Fonts::new(),
     };
-    let theme = Theme::default();
+    let mut theme = Theme::from_config(&layout.theme);
     let mut assets = Assets::new();
     // 顶部消息弹窗；CS80_NOTIFY_DEMO=1 启动就来一条，方便看动效。
     let mut notifier = notify::Notifier::new(&host, notify_sound.and_then(|p| {
@@ -191,6 +191,9 @@ fn main() -> Result<()> {
                 if let Some(value) = data.layout_snapshot().filter(|value| value != &last_layout) {
                     match serde_json::from_value::<Layout>(value.clone()) {
                         Ok(next) => {
+                            if next.theme != layout.theme {
+                                theme = Theme::from_config(&next.theme);
+                            }
                             layout = next;
                             layout_generation += 1;
                             dirty = true;

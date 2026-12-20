@@ -1,6 +1,5 @@
 // 设备像素推送：把每个格子的 canvas 拼成整帧 800×1280，只发脏的 32×16 tile。
-import { CELL, H, ROWS, W, api, activePage, loadPageModule, state, postBinary } from './core.js';
-import { THEME } from './widgets.js';
+import { CELL, H, ROWS, W, api, activePage, layoutTheme, loadPageModule, state, postBinary } from './core.js';
 
 const TW = 32;
 const TH = 16;
@@ -47,8 +46,8 @@ export class Pusher {
   async compose(tiles) {
     const ctx = this.ctx;
     const page = activePage();
-    const theme = THEME;
-    ctx.fillStyle = theme.bg || '#141519';
+    const theme = layoutTheme();
+    ctx.fillStyle = theme.bg;
     ctx.fillRect(0, 0, W, H);
     if (!page) return;
     if (page.type === 'custom') {

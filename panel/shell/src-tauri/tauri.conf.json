@@ -38,6 +38,8 @@
       "../../web/main.js": "panel/web/main.js",
       "../../web/core.js": "panel/web/core.js",
       "../../web/widgets.js": "panel/web/widgets.js",
+      "../../web/theme.js": "panel/web/theme.js",
+      "../../web/themes.json": "panel/web/themes.json",
       "../../web/editor.js": "panel/web/editor.js",
       "../../web/pusher.js": "panel/web/pusher.js",
       "../../web/styles.css": "panel/web/styles.css",

@@ -1,0 +1,26 @@
+{
+  "default": {
+    "bg": "#141519",
+    "card": "#1a1c22",
+    "cardHi": "#20232b",
+    "fg": "#d6d7dc",
+    "fg2": "#b4b5bd",
+    "fg3": "#8b8c96",
+    "fg4": "#52535c",
+    "accent": "#d8bb85",
+    "up": "#ef6f6f",
+    "down": "#5fc98d"
+  },
+  "forest": {
+    "bg": "#101c19",
+    "card": "#182a24",
+    "cardHi": "#243b32",
+    "fg": "#e1eee8",
+    "fg2": "#b8d5c6",
+    "fg3": "#8db9a4",
+    "fg4": "#779788",
+    "accent": "#9fe1ba",
+    "up": "#f68c86",
+    "down": "#70dba3"
+  }
+}

@@ -41,7 +41,8 @@ qdc1.c / lz4.c / lz4.h      USB sidecar（QDC1 协议、LZ4、影子 framebuffer
 host.py                     常驻 host：HTTP API、数据源、Agent 扫描、屏保(ffmpeg)、锁屏监听、音频（任意格式→MP3→UFS）
 kiosk-guard.sh              Linux 无桌面：守护 headless Chromium，页面卡住就重启（见 ../deploy/）
 web/index.html  styles.css  编辑器骨架 + 设计系统（token 来自 glance 的暗色中性 + 金色 accent）
-web/widgets.js              全部组件 + 卡片外壳 card() + 主题 THEME
+web/widgets.js              组件定义、目录元数据与卡片外壳 card()
+web/themes.json             Canvas 与 Skia 共用的预设色板
 web/pages/*.js              自定义页面（示例：自选股 + 分时图）
 web/core.js                 状态、API、数据调度（按组件 ttl 轮询）
 web/editor.js               gridstack 网格、组件库、属性面板、快捷键
@@ -54,7 +55,7 @@ shell/                      Tauri 2 壳（见 shell/README.md）
 add-screensaver.sh          把任意视频转成 800×1280 / 12 fps 放进屏保目录
 ```
 
-## 组件（17 个）
+## 组件（18 个）
 
 数据有两层缓存：host 侧按源缓存（股票 15s / 资讯 180s…），浏览器侧把 `state.data` 落到
 `localStorage`（单组件 ≤200 KB）→ **换面板、重开窗口先用旧数据画出来**（组件右上角标 `22:52 更新`），
@@ -79,6 +80,7 @@ add-screensaver.sh          把任意视频转成 800×1280 / 12 fps 放进屏�
 | RunCat 条 | 5×2 | 左边奔跑猫 + 右边 CPU/MEM 大数字和折线，宽度不够会自己缩 |
 | 倒计时 | 1×1 | 本地计算 |
 | 便签 | 1×1 | 纯文本 |
+| 本地运行时长 | 2×1 | 本机 Host 进程运行时长，单位可选秒或分钟 |
 | 资讯 | 3×2 | 热榜（接口照 newsnow，共 12 个源）：今日头条 / 百度 / 知乎 / 微博 / 贴吧 / V2EX / 掘金 / 少数派 / IT之家 / 36氪 / 华尔街见闻 / Hacker News。属性面板里**勾选启用、↑↓ 调 Tab 顺序、输入框改 Tab 名字**（如「今日头条」→「头条」），`rotate` 秒数轮播；行数由高度决定；右上角小字 `22:52 更新`（全挂了才变「更新失败·重取中」，数据仍保留） |
 | 假期 | 1×1 | 下一个假期倒计时（数据照 holiday-cn，按国务院公布的调休表）；四种版式按宽高自动切：宽扁=大数字 / 竖版=假期列表 / 方形=名字+大数字 / 大卡=左边大数字+右边后续假期 |
 | Home Assistant | 5×2 / 2×2 | 本地 HA REST API：室内温度/湿度、室外天气、空调、灯/开关、门窗/门锁、功率、媒体；token 在 `~/.cs80_panel/config.json`，浏览器只拿 entity_id 的 state。见下 |
@@ -149,6 +151,21 @@ layout.json。组件 config 只放 entity_id：
 - 添加：点组件库；移动：拖；缩放：拖四角/四边；微调 `←↑↓→`；复制 `⌘D`；删除 `⌫`
 - 多画布：顶部 tab 切换（单击切换、双击改名、`＋` 新建、「删除画布」删当前页）
 - 布局文件 `~/.cs80_panel/layout.json`，可导出/导入 JSON
+
+### 主题与本地组件库
+
+在主题区选择「默认」或「松林」，也可以展开「调整颜色」。网格画布和示例卡片会立即预览。自定义及 Rust 画布在保存后刷新。「保存主题」把颜色写入布局 JSON，重启 Host 和编辑器后会重新加载。「还原默认」先预览默认色，再用「保存主题」应用。取消预览会回到上次保存的颜色。
+
+Canvas 与 Rust 使用 [同一份默认色板](web/themes.json)。布局的 `theme` 支持 `bg`、`card`、`cardHi`、`fg`、`fg2`、`fg3`、`fg4`、`accent`、`up`、`down`，色值为不透明的 `#RRGGBB`。缺失或无效的颜色逐项使用默认值。保存会保留旧布局中的额外主题字段。
+
+组件库按名称、类型 ID、描述和关键词搜索。选中组件可以在添加前看到预览。添加需要网格画布有足够空间，已满时可新建一页。搜索、预览和添加均由本机 Host 提供。「本地运行时长」也可离线取数，单位可选秒或分钟，标题和单位随布局保存。它每五秒重新采样，可在属性面板点「刷新数据」立即请求本机 Host。运行时长从 Host 进程启动起算，重启后重新计时。其他组件的实时数据仍取决于各自的数据源。
+
+#### 接入一个本地组件
+
+1. 在 [`web/widgets.js`](web/widgets.js) 的 `WIDGETS` 注册类型 ID、`label`、`description`、`icon`、`min`、默认 `config` 和 `draw`，可增加 `keywords`。目录直接读取这些定义。通过 `fields` 暴露配置项，通过 `sample` 给目录预览提供独立的本地样本。
+2. 动态组件通过 `needs` 声明本地 `/api/data/<kind>` 和缓存时长。若支持手动刷新，设 `refreshable: true`。在 [`host.py`](host.py) 中返回数据和毫秒时间戳 `fetchedAt`。绘制接收当前主题，处理空数据和缓存过期状态。
+3. 在 [Rust 组件分发表](../renderer/src/widgets/mod.rs) 注册同一类型 ID，实现相同的配置、取数和主题字段。可参考 [本地运行时长 Canvas 定义](web/widgets.js) 和 [Skia 实现](../renderer/src/widgets/local_uptime.rs)。
+4. 用 [无设备入口](../renderer/README.md#12-无设备回归与截图比对) 验证布局往返、本地数据和双端截图。测试使用合成数据，真实编辑器另在临时目录和 loopback 端口执行离线回归。
 
 ## 多画布与自定义页面
 

@@ -1,9 +1,10 @@
 // 编辑器：多画布（页面 tab）+ gridstack 网格 + 组件属性 + 自定义页面编辑
 import {
   CELL, COLS, ROWS, W, H, state, activePage, gridPage, loadLayout, saveLayout,
-  setActivePage, touchWidget, widgetById,
+  layoutTheme, setActivePage, touchWidget, widgetById,
 } from './core.js';
-import { THEME, WIDGETS, NEWS_TABS, NEWS_LABEL, newsSources, newsRotateSeconds } from './widgets.js';
+import { WIDGETS, NEWS_TABS, NEWS_LABEL, newsSources, newsRotateSeconds } from './widgets.js';
+import { THEME_PRESETS, resolveTheme } from './theme.js';
 
 const { GridStack } = window;
 
@@ -56,6 +57,8 @@ let confirmedActivePage = null;
 let previewTimer = null;
 let previewRequest = null;
 let dragging = false;
+let catalogType = null;
+let themeDraft = null;
 const interacting = () => dragging;
 
 const el = (sel) => document.querySelector(sel);
@@ -71,7 +74,7 @@ function toast(msg, kind = '') {
   setTimeout(() => node.remove(), 2200);
 }
 
-function drawWidget(ctx, w, rect) {
+function drawWidget(ctx, w, rect, theme = layoutTheme(), data = state.data[w.id]) {
   const def = WIDGETS[w.type];
   if (!def) return;
   ctx.save();
@@ -80,7 +83,7 @@ function drawWidget(ctx, w, rect) {
     ctx.rect(rect.x, rect.y, rect.w, rect.h);
     ctx.clip();
     ctx.beginPath();
-    def.draw(ctx, rect, w.config || {}, state.data[w.id], THEME);
+    def.draw(ctx, rect, w.config || {}, data, theme);
   } catch (e) {
     ctx.fillStyle = '#3a1d1d';
     ctx.fillRect(rect.x, rect.y, rect.w, rect.h);
@@ -113,7 +116,7 @@ export function renderTile(w) {
 }
 
 function drawPreviewMessage(ctx, message, detail = '') {
-  ctx.fillStyle = THEME.bg;
+  ctx.fillStyle = layoutTheme().bg;
   ctx.fillRect(0, 0, W, H);
   ctx.fillStyle = '#ffd7d7';
   ctx.font = '400 20px -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif';
@@ -189,6 +192,7 @@ export async function renderAll() {
   if (!page) return;
   if (page.type === 'grid') {
     for (const w of page.widgets) renderTile(w);
+    renderThemeBoard();
   }
   // 模块页面由 Rust renderer 的 /preview.png 刷新，
   // 不跟随 200ms 的 grid tick；否则会把预览图每 200ms 清掉。
@@ -220,18 +224,24 @@ function writeLayout(operation) {
   return result;
 }
 
-async function persistLayout(generation) {
+async function persistLayout(generation, theme) {
   try {
-    const revision = await writeLayout(saveLayout);
-    if (generation !== saveGeneration) return;
+    const revision = await writeLayout(async () => {
+      const saved = await saveLayout(theme);
+      if (theme !== undefined) state.layout.theme = theme;
+      return saved;
+    });
+    if (generation !== saveGeneration) return true;
     state.layoutRevision = revision;
     previewDirty = false;
     const page = activePage();
     if (page && previewTimer !== null) {
       renderPagePreview(page, el('#custom-canvas').getContext('2d'));
     }
+    return true;
   } catch (e) {
     toast('保存失败：' + e.message, 'warn');
+    return false;
   }
 }
 
@@ -353,6 +363,7 @@ function mountGrid() {
     grid = null;
   }
   el('#grid').innerHTML = '';
+  el('#grid').style.backgroundColor = layoutTheme().bg;
   el('#custom-holder').hidden = true;
   el('#board').hidden = false;
 
@@ -433,6 +444,8 @@ async function mountActivePage() {
   if (page.type === 'grid') mountGrid();
   else mountPagePreview(page);
   renderInspector();
+  updateCatalogPreview();
+  renderThemeBoard();
 }
 
 /** kiosk 用：重新拉布局并原地重建，不整页 reload。
@@ -442,6 +455,8 @@ export async function reloadLayout() {
   stopPagePreview();
   await loadLayout();
   previewDirty = false;
+  themeDraft = null;
+  updateThemeControls();
   await mountActivePage();
   renderTabs();
 }
@@ -455,20 +470,24 @@ function syncCellFromNode(node) {
 
 // ---------------- 组件增删 ----------------
 function addWidget(type, pos) {
+  if (readOnly) return null;
   const page = gridPage();
   const def = WIDGETS[type];
   if (!page || !def) {
     toast('自定义画布不能放组件，先新建一个网格画布', 'warn');
     return null;
   }
-  const [mw, mh] = def.min || [1, 1];
-  const w = Math.max(2, mw);
-  const h = Math.max(1, mh);
+  const [w, h] = widgetSize(def);
+  const cell = pos ? [pos.x, pos.y, w, h] : firstFree(w, h);
+  if (!cell) {
+    toast('画布空间不足，请腾出空间或新建网格画布', 'warn');
+    return null;
+  }
   const widget = {
     id: `${type}-${Math.random().toString(36).slice(2, 7)}`,
     type,
-    cell: pos ? [pos.x, pos.y, w, h] : firstFree(w, h),
-    config: { ...(def.config || {}) },
+    cell,
+    config: structuredClone(def.config || {}),
   };
   page.widgets.push(widget);
   const node = makeTileElement(widget);
@@ -494,7 +513,7 @@ function firstFree(w, h) {
       if (!clash) return [x, y, w, h];
     }
   }
-  return [0, 0, w, h];
+  return null;
 }
 
 function removeWidget(id) {
@@ -519,7 +538,7 @@ function duplicateWidget(id) {
   const copy = {
     id: `${src.type}-${Math.random().toString(36).slice(2, 7)}`,
     type: src.type,
-    cell: firstFree(src.cell[2], src.cell[3]),
+    cell: firstFree(src.cell[2], src.cell[3]) || [0, 0, src.cell[2], src.cell[3]],
     config: { ...src.config },
   };
   page.widgets.push(copy);
@@ -593,7 +612,7 @@ function renderInspector() {
     return;
   }
   const def = WIDGETS[w.type] || {};
-  const fields = FIELDS[w.type] || [];
+  const fields = def.fields || FIELDS[w.type] || [];
   box.innerHTML = `
     <div class="section-label">${def.label || w.type} · ${w.type}</div>
     <div class="field"><label>标题（留空用默认）</label>
@@ -604,7 +623,10 @@ function renderInspector() {
           ? `<div class="field"><label>${label}</label>
              <select class="input" data-cfg="${key}">
                ${options
-                 .map((o) => `<option value="${esc(o)}"${(w.config[key] ?? options[0]) === o ? ' selected' : ''}>${esc(o)}</option>`)
+                 .map((option, i) => {
+                   const [value, text] = Array.isArray(option) ? option : [option, option];
+                   return `<option value="${esc(value)}"${(w.config[key] ?? (i === 0 ? value : null)) === value ? ' selected' : ''}>${esc(text)}</option>`;
+                 })
                  .join('')}
              </select></div>`
           : `<div class="field"><label>${label}</label>
@@ -627,6 +649,7 @@ function renderInspector() {
     <div class="row" style="margin-top:12px">
       <button class="btn btn-sm" data-act="dup">复制</button>
       <button class="btn btn-sm" data-act="del">删除</button>
+      ${def.refreshable ? '<button class="btn btn-sm" data-act="refresh">刷新数据</button>' : ''}
     </div>
     ${def.needs ? `<div class="hint" style="margin-top:10px">数据源 <code>${def.needs.kind}</code>，缓存 ${typeof def.needs.ttl === 'function' ? '动态' : Math.round((def.needs.ttl || 0) / 1000) + 's'}</div>` : ''}`;
 
@@ -685,6 +708,9 @@ function renderInspector() {
   if (w.type === 'news') bindNewsControls(box, w);
   box.querySelector('[data-act="dup"]').onclick = () => duplicateWidget(w.id);
   box.querySelector('[data-act="del"]').onclick = () => removeWidget(w.id);
+  if (def.refreshable) {
+    box.querySelector('[data-act="refresh"]').onclick = () => hooks.refreshWidget?.(w);
+  }
 }
 
 /** Agent 组件配置：agent 分组 + 每个 agent 下的任务，都能单独取消勾选 */
@@ -823,6 +849,7 @@ export async function initEditor(h) {
   readOnly = !!hooks.readOnly;
   await loadLayout();
   buildPalette();
+  bindThemeControls();
   await mountActivePage();
   renderTabs();
 
@@ -835,20 +862,160 @@ export async function initEditor(h) {
 }
 
 function buildPalette() {
+  const search = el('#catalog-search');
+  if (!search || readOnly) return;
   const box = el('#palette');
-  box.innerHTML = Object.entries(WIDGETS)
-    .map(
-      ([type, def]) => `
-      <div class="palette-item" data-type="${type}" title="点击添加 ${def.label}">
-        <svg viewBox="0 0 16 16">${def.icon || ''}</svg>
-        <span>${def.label}</span>
-        <small>${def.min ? def.min.join('×') + ' 起' : ''}</small>
-      </div>`
-    )
-    .join('');
-  box.querySelectorAll('.palette-item').forEach((item) => {
-    item.addEventListener('click', () => addWidget(item.dataset.type));
-  });
+  function renderResults() {
+    const terms = search.value.toLowerCase().trim().split(/\s+/).filter(Boolean);
+    const entries = Object.entries(WIDGETS).filter(([type, def]) => {
+      const text = [type, def.label, def.description, def.keywords].join(' ').toLowerCase();
+      return terms.every((term) => text.includes(term));
+    });
+    if (!entries.some(([type]) => type === catalogType)) catalogType = null;
+    box.innerHTML = entries.map(([type, def]) => `
+      <button type="button" class="palette-item" data-type="${type}" aria-pressed="${type === catalogType}">
+        <svg viewBox="0 0 16 16" aria-hidden="true">${def.icon || ''}</svg>
+        <span>${esc(def.label)}</span>
+        <small>${widgetSize(def).join('×')} 格</small>
+      </button>`).join('') || '<p class="hint" role="status">未找到组件</p>';
+    updateCatalogPreview();
+  }
+  search.oninput = renderResults;
+  box.onclick = (event) => {
+    const button = event.target.closest('.palette-item');
+    if (!button) return;
+    catalogType = button.dataset.type;
+    box.querySelectorAll('.palette-item').forEach((item) => {
+      item.setAttribute('aria-pressed', String(item === button));
+    });
+    updateCatalogPreview();
+  };
+  el('#catalog-add').onclick = () => {
+    if (catalogType) addWidget(catalogType);
+  };
+  renderResults();
+}
+
+function widgetSize(def) {
+  const [width, height] = def.min || [1, 1];
+  return [Math.max(2, width), Math.max(1, height)];
+}
+
+function drawSample(canvas, type, theme) {
+  const def = WIDGETS[type];
+  const [width, height] = widgetSize(def);
+  canvas.width = width * CELL;
+  canvas.height = height * CELL;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = theme.bg;
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  drawWidget(ctx, { type, config: def.config }, { x: 0, y: 0, w: canvas.width, h: canvas.height },
+    theme, def.sample ?? null);
+}
+
+function updateCatalogPreview() {
+  const details = el('#catalog-details');
+  if (!details || readOnly) return;
+  details.hidden = !catalogType;
+  if (!catalogType) return;
+  const def = WIDGETS[catalogType];
+  const add = el('#catalog-add');
+  add.disabled = !gridPage();
+  el('#catalog-description').textContent = [
+    def.description,
+    def.needs ? (def.sample ? '示例数据' : '实际数据在添加后加载') : '',
+    add.disabled ? '请先选择网格画布' : '',
+  ].filter(Boolean).join(' · ');
+  drawSample(el('#catalog-preview'), catalogType, themeDraft || layoutTheme());
+}
+
+const COLOR_LABELS = {
+  bg: '画布', card: '卡片', cardHi: '高亮', fg: '主文字', fg2: '次文字',
+  fg3: '辅助', fg4: '弱文字', accent: '强调', up: '上涨', down: '下跌',
+};
+
+function renderThemeBoard() {
+  const canvas = el('#theme-board-preview');
+  if (!canvas) return;
+  const page = gridPage();
+  canvas.hidden = !themeDraft || !page;
+  if (canvas.hidden) return;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = themeDraft.bg;
+  ctx.fillRect(0, 0, W, H);
+  for (const widget of page.widgets) {
+    const [x, y, width, height] = widget.cell;
+    drawWidget(ctx, widget, { x: x * CELL, y: y * CELL, w: width * CELL, h: height * CELL }, themeDraft);
+  }
+}
+
+function updateThemeControls() {
+  if (!el('#theme-controls') || readOnly) return;
+  const theme = themeDraft || layoutTheme();
+  const preset = Object.entries(THEME_PRESETS).find(([, colors]) =>
+    Object.keys(COLOR_LABELS).every((key) => colors[key] === theme[key]));
+  el('#theme-preset').value = preset?.[0] ?? 'custom';
+  for (const input of el('#theme-colors').querySelectorAll('input')) {
+    input.value = theme[input.dataset.color];
+  }
+  el('#theme-save').disabled = !themeDraft;
+  el('#theme-cancel').disabled = !themeDraft;
+  el('#theme-status').textContent = themeDraft ? '正在预览 · 保存后应用' : '已应用';
+  drawSample(el('#theme-preview'), 'local_uptime', theme);
+  updateCatalogPreview();
+  renderThemeBoard();
+}
+
+function bindThemeControls() {
+  const controls = el('#theme-controls');
+  if (!controls) return;
+  controls.disabled = readOnly;
+  if (readOnly) return;
+  const colors = el('#theme-colors');
+  colors.innerHTML = Object.entries(COLOR_LABELS).map(([key, label]) =>
+    `<label>${label}<input type="color" data-color="${key}"></label>`).join('');
+  colors.oninput = ({ target }) => {
+    themeDraft = { ...(themeDraft || layoutTheme()), [target.dataset.color]: target.value };
+    updateThemeControls();
+  };
+  el('#theme-preset').onchange = ({ target }) => {
+    themeDraft = THEME_PRESETS[target.value] || { ...(themeDraft || layoutTheme()) };
+    updateThemeControls();
+  };
+  el('#theme-reset').onclick = () => {
+    themeDraft = THEME_PRESETS.default;
+    updateThemeControls();
+  };
+  el('#theme-cancel').onclick = () => {
+    themeDraft = null;
+    updateThemeControls();
+  };
+  el('#theme-save').onclick = async () => {
+    if (!themeDraft) return;
+    controls.disabled = true;
+    const existing = state.layout.theme;
+    const theme = { ...(existing && !Array.isArray(existing) && typeof existing === 'object' ? existing : {}), ...themeDraft };
+    clearTimeout(saveTimer);
+    saveTimer = null;
+    const wasDirty = previewDirty;
+    const generation = markLayoutDirty();
+    const saved = await persistLayout(generation, theme);
+    controls.disabled = false;
+    if (saved) {
+      themeDraft = null;
+      el('#grid').style.backgroundColor = layoutTheme().bg;
+      renderAll();
+      hooks.onLayoutChange?.();
+    } else if (!wasDirty && generation === saveGeneration) {
+      previewDirty = false;
+      if (previewTimer !== null) {
+        renderPagePreview(activePage(), el('#custom-canvas').getContext('2d'));
+      }
+    }
+    updateThemeControls();
+    if (!saved) el('#theme-status').textContent = '保存失败，可重试或取消预览';
+  };
+  updateThemeControls();
 }
 
 function onKey(ev) {

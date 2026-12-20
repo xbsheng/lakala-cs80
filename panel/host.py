@@ -43,6 +43,7 @@ CONF_DIR = os.path.join(os.path.expanduser("~"), ".cs80_panel")  # 跨平台：�
 AGENT_STATUS_DIR = os.path.join(CONF_DIR, "agent-status")  # Agent extension/hook 写出的精确状态
 SIDECAR_LOG = os.path.join(CONF_DIR, "sidecar.log")
 WEB_LOG = os.path.join(CONF_DIR, "web.log")
+HOST_STARTED = time.monotonic()
 # CS80_BRIGHTNESS=100 强制锁定到 100。默认由白天偏好和夜间窗口决定。
 BRIGHTNESS_PIN = int(os.environ.get("CS80_BRIGHTNESS", "0") or 0)
 
@@ -3557,6 +3558,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/data/system":
             # 0.9s 缓存：多个组件共用一次采样，网速差分才有固定 dt
             return self._send(200, LOCAL_CACHE.get("sys", 0.9, system_metrics))
+        if path == "/api/data/local_uptime":
+            return self._send(200, {"seconds": int(time.monotonic() - HOST_STARTED),
+                                    "fetchedAt": int(time.time() * 1000)})
         if path == "/api/data/ha":
             ids = [x.strip() for x in (qs.get("entities") or [""])[0].split(",") if x.strip()]
             if not ids:
