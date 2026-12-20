@@ -259,14 +259,8 @@ fn query(url: &str, key: &str) -> Result<Option<String>, ()> {
 
 /// GET /preview.png reads the active page by default. A page-scoped request supplies
 /// both page and revision, and receives 202 until that exact pair has a PNG.
-pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> Option<Arc<Mutex<Preview>>> {
-    let server = match Server::http(addr) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("preview server {addr}: {e}");
-            return None;
-        }
-    };
+pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> anyhow::Result<Arc<Mutex<Preview>>> {
+    let server = Server::http(addr).map_err(|e| anyhow::anyhow!("preview server {addr}: {e}"))?;
     let preview = Arc::new(Mutex::new(Preview::new(layout)));
     let shared = Arc::clone(&preview);
     let renderer = thread::current();
@@ -338,6 +332,7 @@ pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> Option<Arc<Mute
                         "ok": true,
                         "frame": if ready { "ready" } else { "pending" },
                         "push_enabled": push_enabled,
+                        "pid": std::process::id(),
                     });
                     let mut resp = Response::from_string(body.to_string());
                     resp.add_header(header("Content-Type", "application/json"));
@@ -356,7 +351,7 @@ pub fn start(addr: &str, push_enabled: bool, layout: &Layout) -> Option<Arc<Mute
             }
         }
     });
-    Some(preview)
+    Ok(preview)
 }
 
 #[cfg(test)]

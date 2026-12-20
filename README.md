@@ -67,16 +67,17 @@ py\python.exe flash_oneclick.py --yes       :: 全自动
 仓库根目录的 `cs80` 脚本把 host 和 Rust renderer 管起来，Mac / Linux 通用（Windows 用 `panel\run-windows.cmd`）：
 
 ```bash
-./cs80 start              # host + Rust renderer（默认；屏上出画面，内存 ~50-80 MB）
-./cs80 start --no-device  # 只开编辑器设计布局，不碰 USB
-./cs80 start --chrome     # 改用 Chrome 窗口当像素源（旧路径，~900 MB 内存）
-./cs80 status             # 进程 + 设备状态 + renderer 内存
+./cs80 start --no-device  # 仅编辑，Python Host
+./cs80 start --preview    # 编辑与 Rust PNG 预览，USB 关闭
+./cs80 start              # Rust 设备推送，需 panel/qdc1
+./cs80 start --chrome     # macOS Chrome/Edge 设备推送回退
+./cs80 status             # HTTP 就绪、设备状态及 renderer 资源采样
 ./cs80 logs -f            # 跟日志（~/.cs80_panel/log/）
 ./cs80 stop               # 先停 renderer 再停 host
-./cs80 restart
+./cs80 restart --preview  # 切换启动模式
 ```
 
-不装脚本也能手跑：`python3 panel/host.py` + `renderer/target/release/cs80-renderer --push --fps 10`。
+编辑器默认地址为 `http://127.0.0.1:8787/`。构建和预览 API 见 [renderer/README.md](renderer/README.md#本地启动与预览)。
 
 ## 买第二台设备怎么接（10 步）
 
@@ -139,7 +140,7 @@ sudo systemctl enable --now cs80-panel cs80-kiosk
     （进程活着但页面被冻结时，systemd 的 `Restart=` 是发现不了的）。
   - 编辑器改完布局后 kiosk **原地重建画布**（`reloadLayout()`），不再整页 reload，省掉 2~5 秒空档。
   - Chromium 路径按本机 Playwright 安装位置写在脚本里，换机器改 `CS80_CHROME` 或脚本默认值。
-- Linux 上不带 `?kiosk=1` 的页面默认只编辑、不推帧（按钮显示“后台推送中”），避免和 kiosk 抢帧。
+- Linux 上不带 `?kiosk=1` 的页面默认只编辑（按钮显示“后台推送模式”），避免和 kiosk 抢帧。无设备模式下，`?kiosk=1` 也关闭推送。
 - 需要 root，或给 `2c7c:0901` 加 udev 规则；首次 claim 会把接口 32 从 `option` 驱动摘下来（`ttyUSB6` 消失），属正常。
 - 界面无鉴权，`--host 0.0.0.0` 仅限可信内网；外网用 `ssh -L 8787:127.0.0.1:8787`。
 - Linux 下锁屏/显示器休眠联动不可用，其余功能（帧、patch、屏保、音频）一致。

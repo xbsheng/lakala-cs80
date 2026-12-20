@@ -6,12 +6,14 @@ import { applyZoom, deleteCurrentPage, initEditor, renderAll, renderTile, reload
 const el = (sel) => document.querySelector(sel);
 const QS = new URLSearchParams(location.search);
 const KIOSK = QS.has("kiosk");
-const EDIT_ONLY = !!window.__CS80_HEADLESS__ && !KIOSK;
+const NO_DEVICE = window.__CS80_LOCAL__?.noDevice;
+const EDIT_ONLY = NO_DEVICE || (!!window.__CS80_HEADLESS__ && !KIOSK);
 const pusher = new Pusher({ editOnly: EDIT_ONLY });
 
 function paintPushSource() {
   const btn = el('#btn-pause');
-  const label = EDIT_ONLY ? '后台推送中'
+  const label = NO_DEVICE ? '设备推送已关闭'
+    : EDIT_ONLY ? '后台推送模式'
     : pusher.source === 'rust' ? 'Rust 推屏中'
     : pusher.saverActive || pusher.source === 'saver' ? '屏保播放中'
     : !pusher.lease && pusher.source === 'browser' ? '另一窗口推屏中'
@@ -90,7 +92,8 @@ function paintDevice(st) {
   const pill = el('#device-pill');
   pill.className = 'pill ' + (up ? 'on' : st.device === 'connecting' ? '' : 'off');
   el('#device-text').textContent =
-    up ? '设备在线' : st.device === 'connecting' ? '连接设备…' : st.device === 'host-down' ? 'host 未运行' : '设备离线';
+    up ? '设备在线' : st.device === 'none' ? '仅编辑 / 预览'
+      : st.device === 'connecting' ? '连接设备…' : st.device === 'host-down' ? 'host 未运行' : '设备离线';
   // 设备重新上线（拔插/休眠唤醒后 sidecar 重启）→ 必须整帧重推，设备端 framebuffer 状态已丢
   if (up && wasUp === false) {
     toastDevice('设备已重连，重推整帧');
@@ -121,6 +124,7 @@ function paintDevice(st) {
        session <code>${st.session ?? '—'}</code> · 最近事件 <code>${side.event || '—'}</code>
        ${st.needs_replug ? '<br><b>设备推帧持续失败：拔插 Type-C 重新枚举</b>' : ''}
        ${side.wire ? ` · ${side.wire} B` : ''}`
+    : st.device === 'none' ? 'USB 已关闭。'
     : `未连上设备${st.reason ? '（' + st.reason + '）' : ''}<br>检查 Type-C 数据线 / 供电 / 官方上位机是否占着串口。<br>
        日志 <code>${(st.logs && st.logs.sidecar) || '~/.cs80_panel/sidecar.log'}</code>`;
 

@@ -146,13 +146,18 @@ async function renderPagePreview(page, ctx) {
     drawPreviewMessage(ctx, 'Rust renderer 预览不可用', '缺少布局版本');
     return;
   }
+  const port = window.__CS80_LOCAL__?.previewPort ?? 8788;
+  if (port === 0) {
+    drawPreviewMessage(ctx, 'Rust renderer 预览未启用', '使用 ./cs80 restart --preview');
+    return;
+  }
   const request = new AbortController();
   previewRequest = request;
   const isCurrent = () => previewRequest === request && activePage() === page
     && state.layoutRevision === revision;
   const timeout = setTimeout(() => request.abort(), 4500);
   const opts = { cache: 'no-store', signal: request.signal };
-  const base = `${location.protocol}//${location.hostname}:8788`;
+  const base = `${location.protocol}//${location.hostname}:${port}`;
   try {
     const query = new URLSearchParams({ page: page.id, revision });
     const res = await fetch(`${base}/preview.png?${query}`, opts);
